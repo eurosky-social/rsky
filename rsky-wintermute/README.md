@@ -111,7 +111,7 @@ RUST_LOG=info \
 | `HANDLE_RESOLUTION_CONCURRENCY` | `50` | Concurrent handle resolutions within a batch |
 | `HANDLE_STALE_VALID_SHARE` | `50` | Percent of each handle-resolution batch reserved for re-verifying stale non-NULL handles (0-100) |
 | `FETCH_ALLOW_PRIVATE` | (unset) | Let repository and status fetches reach private or plain-http hosts (local development only); otherwise only public https hosts are reachable |
-| `RECORD_SKIP_BOILERPLATE` | `false` | Write likes, reposts, follows and blocks to their typed tables only, not to `record`. The appview must rebuild those records from the typed tables (`getLikeRecords` and the others synthesized) and keep their takedowns there. `fill_repo_gaps`, `reindex_did` and `car_loader` read both, so they work with either setting |
+| `RECORD_SKIP_BOILERPLATE` | `false` | Write likes, reposts, follows and blocks to their typed tables only, not to `record`. The appview must rebuild those records from the typed tables (`getLikeRecords` and the others synthesized) and keep their takedowns there. `fill_repo_gaps`, `reindex_did` and `car_loader` read both, so they work with either setting. Deletes of these four reach their typed tables whatever the setting, unless `record` holds a newer copy, so turning it off again is safe |
 | `RECONCILE_PDS_URL` | (none) | The PDS `reindex_did` reads frontiers and exports from, as a fixed address |
 | `RECONCILE_PDS_ADMIN_PASSWORD` | (none) | Admin password for the frontier read on that PDS |
 

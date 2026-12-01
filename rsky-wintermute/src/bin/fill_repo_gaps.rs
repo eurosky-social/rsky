@@ -420,9 +420,9 @@ struct Deletes {
 
 /// Removes records through the indexer at revision `rev`, as a live delete
 /// would. A record in `record` is deleted only if it was indexed from `rev`
-/// or an older revision; with `skip_boilerplate`, likes, reposts, follows and
-/// blocks are deleted from their typed tables whatever their revision, as the
-/// indexer does then.
+/// or an older revision; likes, reposts, follows and blocks are deleted from
+/// their typed tables unless `record` holds a newer copy, whatever
+/// `skip_boilerplate` says.
 async fn apply_deletes(
     pool: &deadpool_postgres::Pool,
     uris: &[String],
