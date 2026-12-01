@@ -1257,28 +1257,39 @@ impl IndexerManager {
         Ok(applied)
     }
 
+    /// Deletes the record's copy in `record` when it is not newer than the
+    /// delete, and says whether the delete applies to the record's own table.
+    ///
+    /// Without `own_table` (posts and the rest) the delete applies only when
+    /// it removed the copy, as in the TypeScript dataplane. With `own_table`
+    /// (likes, reposts, follows and blocks, see
+    /// [`crate::config::boilerplate_collection`]) it applies unless `record`
+    /// holds a newer copy: most of them have no copy at all since
+    /// `RECORD_SKIP_BOILERPLATE`, whatever that switch says now (INF-138).
     async fn delete_generic_record(
         client: &deadpool_postgres::Client,
         uri: &str,
         rev: &str,
+        own_table: bool,
     ) -> Result<bool, WintermuteError> {
-        // Delete the record from the record table (matching TypeScript dataplane behavior)
-        // Only delete if the record's rev is <= the delete operation's rev
-        let result = client
-            .query_opt(
-                "DELETE FROM record
-                 WHERE uri = $1 AND rev <= $2
-                 RETURNING uri",
+        // `newer` reads the table as it was before the DELETE.
+        let row = client
+            .query_one(
+                "WITH d AS (DELETE FROM record WHERE uri = $1 AND rev <= $2 RETURNING uri)
+                 SELECT EXISTS (SELECT 1 FROM d),
+                        EXISTS (SELECT 1 FROM record WHERE uri = $1 AND rev > $2)",
                 &[&uri, &rev],
             )
             .await?;
+        let deleted: bool = row.get(0);
+        let newer: bool = row.get(1);
 
         // Also delete from duplicate_record table
         client
             .execute("DELETE FROM duplicate_record WHERE uri = $1", &[&uri])
             .await?;
 
-        Ok(result.is_some())
+        Ok(deleted || (own_table && !newer))
     }
 
     pub async fn process_job(
@@ -1669,15 +1680,17 @@ impl IndexerManager {
                 }
             }
             WriteAction::Delete => {
-                // Boilerplate deletes bypass the record gate: the typed
+                // Likes, reposts, follows and blocks reach their own table
+                // unless `record` holds a newer copy, whatever
+                // `RECORD_SKIP_BOILERPLATE` says (INF-138). The own-table
                 // delete is idempotent when the row is already absent.
-                let applied =
-                    if skip_boilerplate && crate::config::boilerplate_collection(&collection) {
-                        drop(Self::delete_generic_record(client, &job.uri, &job.rev).await);
-                        true
-                    } else {
-                        Self::delete_generic_record(client, &job.uri, &job.rev).await?
-                    };
+                let applied = Self::delete_generic_record(
+                    client,
+                    &job.uri,
+                    &job.rev,
+                    crate::config::boilerplate_collection(&collection),
+                )
+                .await?;
 
                 if !applied {
                     return Ok(());
@@ -2016,13 +2029,8 @@ impl IndexerManager {
         // phase split must clear the old row first, or the new record is
         // silently dropped on its (subject, creator)-style unique conflict.
         if !deletes.is_empty() {
-            let (delete_results, bf) = Box::pin(Self::batch_delete_records(
-                pool,
-                &deletes,
-                bulk_load,
-                skip_boilerplate,
-            ))
-            .await;
+            let (delete_results, bf) =
+                Box::pin(Self::batch_delete_records(pool, &deletes, bulk_load)).await;
             batch_failed |= bf;
             results.extend(delete_results);
         }
@@ -2049,7 +2057,6 @@ impl IndexerManager {
         pool: &Pool,
         jobs: &[&(Vec<u8>, IndexJob)],
         bulk_load: bool,
-        skip_boilerplate: bool,
     ) -> (Vec<(Vec<u8>, Result<(), WintermuteError>)>, bool) {
         use crate::metrics;
         use std::collections::{BTreeMap, HashSet};
@@ -2115,18 +2122,41 @@ impl IndexerManager {
         let uris: Vec<String> = parsed.iter().map(|p| p.uri.clone()).collect();
         let revs: Vec<String> = parsed.iter().map(|p| p.job.rev.clone()).collect();
 
-        // Rev-gated generic record delete; only applied uris get collection cleanup
-        let mut applied: HashSet<String> = match client
+        // Rev-gated generic record delete; only applied uris get collection
+        // cleanup. A delete applies when it removed the copy in `record`; for
+        // likes, reposts, follows and blocks also when `record` holds no newer
+        // copy, whatever `RECORD_SKIP_BOILERPLATE` says (INF-138): most of
+        // them have no copy there at all. `newer` reads the table as it was
+        // before the DELETE.
+        let applied: HashSet<String> = match client
             .query(
-                "DELETE FROM record r
-                 USING unnest($1::text[], $2::text[]) AS d(uri, rev)
-                 WHERE r.uri = d.uri AND r.rev <= d.rev
-                 RETURNING r.uri",
+                "WITH x AS (SELECT * FROM unnest($1::text[], $2::text[]) AS x(uri, rev)),
+                      d AS (DELETE FROM record r USING x
+                            WHERE r.uri = x.uri AND r.rev <= x.rev
+                            RETURNING r.uri)
+                 SELECT x.uri,
+                        EXISTS (SELECT 1 FROM d WHERE d.uri = x.uri),
+                        EXISTS (SELECT 1 FROM record r WHERE r.uri = x.uri AND r.rev > x.rev)
+                 FROM x",
                 &[&uris, &revs],
             )
             .await
         {
-            Ok(rows) => rows.iter().map(|r| r.get(0)).collect(),
+            Ok(rows) => {
+                let own_table: HashSet<&str> = parsed
+                    .iter()
+                    .filter(|p| crate::config::boilerplate_collection(&p.collection))
+                    .map(|p| p.uri.as_str())
+                    .collect();
+                rows.iter()
+                    .filter_map(|r| {
+                        let uri: String = r.get(0);
+                        let deleted: bool = r.get(1);
+                        let newer: bool = r.get(2);
+                        (deleted || (own_table.contains(uri.as_str()) && !newer)).then_some(uri)
+                    })
+                    .collect()
+            }
             Err(e) => {
                 let err_msg = format!("batch record delete failed: {e}");
                 tracing::error!("{err_msg}");
@@ -2136,15 +2166,6 @@ impl IndexerManager {
                 return (results, false);
             }
         };
-        // Boilerplate deletes bypass the record gate once their rows stop
-        // being written there: the typed DELETE is idempotent on absent rows.
-        if skip_boilerplate {
-            for p in &parsed {
-                if crate::config::boilerplate_collection(&p.collection) {
-                    applied.insert(p.uri.clone());
-                }
-            }
-        }
 
         if let Err(e) = client
             .execute("DELETE FROM duplicate_record WHERE uri = ANY($1)", &[&uris])

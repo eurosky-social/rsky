@@ -3627,6 +3627,179 @@ mod indexer_tests {
         }
     }
 
+    /// A create or delete of one like, repost, follow or block by `creator`.
+    fn own_table_job(
+        collection: &str,
+        creator: &str,
+        post: &str,
+        subject_did: &str,
+        create: bool,
+        rev: &str,
+    ) -> crate::types::IndexJob {
+        let cid = "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4";
+        let ts = "2026-08-04T00:00:00.000Z";
+        let record = if matches!(collection, "app.bsky.feed.like" | "app.bsky.feed.repost") {
+            serde_json::json!({"$type": collection, "subject": {"uri": post, "cid": cid}, "createdAt": ts})
+        } else {
+            serde_json::json!({"$type": collection, "subject": subject_did, "createdAt": ts})
+        };
+        crate::types::IndexJob {
+            uri: format!("at://{creator}/{collection}/deltest"),
+            cid: if create {
+                cid.to_owned()
+            } else {
+                String::new()
+            },
+            action: if create {
+                crate::types::WriteAction::Create
+            } else {
+                crate::types::WriteAction::Delete
+            },
+            record: create.then_some(record),
+            indexed_at: ts.to_owned(),
+            rev: rev.to_owned(),
+            provenance: None,
+        }
+    }
+
+    /// Runs one job through the single-job path, or as a batch of one.
+    async fn run_one(pool: &Pool, job: crate::types::IndexJob, batch: bool, skip: bool) {
+        if batch {
+            let (results, failed) =
+                IndexerManager::process_jobs_batch(pool, &[(b"d".to_vec(), job)], false, skip)
+                    .await;
+            assert!(
+                !failed && results.iter().all(|(_, r)| r.is_ok()),
+                "{results:?}"
+            );
+        } else {
+            IndexerManager::process_job(pool, &job, skip).await.unwrap();
+        }
+    }
+
+    /// INF-138: a delete of a like, repost, follow or block reaches its own
+    /// table whatever `RECORD_SKIP_BOILERPLATE` says. Since that switch most
+    /// of them have no copy in `record`, so the delete must not depend on
+    /// one. Only a newer copy in `record` makes the delete stale.
+    #[tokio::test]
+    async fn deletes_reach_own_tables_without_a_record_copy() {
+        let pool = setup_test_pool();
+        let author = "did:plc:wintermute-test-del-author";
+        cleanup_test_data(&pool, author).await;
+        // (collection, own table, short name)
+        let types = [
+            ("app.bsky.feed.like", "like", "like"),
+            ("app.bsky.feed.repost", "repost", "repost"),
+            ("app.bsky.graph.follow", "follow", "follow"),
+            ("app.bsky.graph.block", "actor_block", "block"),
+        ];
+        // (case, switch at create, create rev, delete rev, row remains)
+        let cases = [
+            ("nocopy", true, "3a", "3b", false),
+            ("oldercopy", false, "3a", "3b", false),
+            ("newercopy", false, "3c", "3b", true),
+        ];
+        let mut failures = Vec::new();
+        for (collection, table, short) in types {
+            for batch in [false, true] {
+                for delete_skip in [false, true] {
+                    for (case, create_skip, create_rev, delete_rev, remains) in cases {
+                        let creator = format!(
+                            "did:plc:wintermute-test-del-{short}-{case}-{batch}-{delete_skip}"
+                        );
+                        let post = format!(
+                            "at://{author}/app.bsky.feed.post/del-{short}-{case}-{batch}-{delete_skip}"
+                        );
+                        cleanup_test_data(&pool, &creator).await;
+                        let client = pool.get().await.unwrap();
+                        for did in [creator.as_str(), author] {
+                            client
+                                .execute(
+                                    "INSERT INTO actor (did, \"indexedAt\") VALUES ($1, NOW()) \
+                                     ON CONFLICT (did) DO NOTHING",
+                                    &[&did],
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        client
+                            .execute(
+                                &format!("DELETE FROM \"{table}\" WHERE creator = $1"),
+                                &[&creator],
+                            )
+                            .await
+                            .unwrap();
+                        client
+                            .execute("DELETE FROM post_agg WHERE uri = $1", &[&post])
+                            .await
+                            .unwrap();
+                        drop(client);
+
+                        let job = |create: bool, rev: &str| {
+                            own_table_job(collection, &creator, &post, author, create, rev)
+                        };
+                        run_one(&pool, job(true, create_rev), batch, create_skip).await;
+                        run_one(&pool, job(false, delete_rev), batch, delete_skip).await;
+
+                        let client = pool.get().await.unwrap();
+                        let rows: i64 = client
+                            .query_one(
+                                &format!("SELECT count(*) FROM \"{table}\" WHERE creator = $1"),
+                                &[&creator],
+                            )
+                            .await
+                            .unwrap()
+                            .get(0);
+                        let count_column = match short {
+                            "like" => Some("likeCount"),
+                            "repost" => Some("repostCount"),
+                            _ => None,
+                        };
+                        let count = if let Some(column) = count_column {
+                            client
+                                .query_one(
+                                    &format!(
+                                        "SELECT COALESCE((SELECT \"{column}\" FROM post_agg WHERE uri = $1), 0)"
+                                    ),
+                                    &[&post],
+                                )
+                                .await
+                                .unwrap()
+                                .get::<_, i64>(0)
+                        } else {
+                            rows
+                        };
+                        drop(client);
+                        let want = i64::from(remains);
+                        if rows != want || count != want {
+                            failures.push(format!(
+                                "{short} {case} batch={batch} switch-at-delete={delete_skip}: \
+                                 rows {rows}, count {count}, want {want}"
+                            ));
+                        }
+                        cleanup_test_data(&pool, &creator).await;
+                        let client = pool.get().await.unwrap();
+                        drop(
+                            client
+                                .execute(
+                                    &format!("DELETE FROM \"{table}\" WHERE creator = $1"),
+                                    &[&creator],
+                                )
+                                .await,
+                        );
+                    }
+                }
+            }
+        }
+        cleanup_test_data(&pool, author).await;
+        assert!(
+            failures.is_empty(),
+            "{} failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     // The stale non-NULL sweep must get a share of every batch even when the
     // NULL-handle backlog alone exceeds the batch (the production shape: tens
     // of millions of unresolvable NULL rows), so imported-but-unverified
