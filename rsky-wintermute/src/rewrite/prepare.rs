@@ -149,6 +149,14 @@ pub async fn prepare(url: &str, t: &Target, o: &PrepareOpts) -> Result<()> {
         &[&ids, &los, &his],
     )
     .await?;
+    let filenode: String = tx
+        .query_one(
+            "SELECT pg_relation_filenode(to_regclass($1))::text",
+            &[&t.source()],
+        )
+        .await?
+        .get(0);
+    state_set(&tx, t, "filenode", &filenode).await?;
     state_set(&tx, t, "pages", &pages.to_string()).await?;
     state_set(&tx, t, "chunk_pages", &o.chunk_pages.to_string()).await?;
     state_set(&tx, t, "prepared_at", &now(&tx).await?).await?;
@@ -350,13 +358,12 @@ fn aux_sql(t: &Target, tablespace: &str) -> String {
     let ts = ident(tablespace);
     format!(
         "CREATE TABLE {state} (key text PRIMARY KEY, value text NOT NULL, at timestamptz NOT NULL DEFAULT now());
-         CREATE TABLE {log} (id bigserial PRIMARY KEY, key text NOT NULL);
-         CREATE INDEX {log_key} ON {log} (key);
+         CREATE TABLE {log} (id bigserial PRIMARY KEY USING INDEX TABLESPACE {ts}, key text NOT NULL) TABLESPACE {ts};
+         CREATE INDEX {log_key} ON {log} (key) TABLESPACE {ts};
          CREATE TABLE {chunk} (id integer PRIMARY KEY, first_page bigint NOT NULL, end_page bigint NOT NULL,
            done_at timestamptz, rows bigint, kept bigint, dropped bigint, via bigint, kept_reasons jsonb,
            archive_file text, archive_end bigint, seconds real);
          CREATE TABLE {slice} (id integer PRIMARY KEY, lo text, hi text, done_at timestamptz, found bigint);
-         CREATE TABLE {untyped} (uri text PRIMARY KEY) TABLESPACE {ts};
          CREATE TABLE {via} (uri text NOT NULL, kind text NOT NULL, via text NOT NULL, via_cid text NOT NULL) TABLESPACE {ts};
          CREATE TABLE {archive} (file text PRIMARY KEY, rows bigint NOT NULL, bytes bigint NOT NULL,
            sha256 text NOT NULL, first_chunk integer, last_chunk integer,
@@ -366,7 +373,6 @@ fn aux_sql(t: &Target, tablespace: &str) -> String {
         log_key = ident(&t.aux_name("log_key")),
         chunk = t.aux("chunk"),
         slice = t.aux("slice"),
-        untyped = t.aux("untyped"),
         via = t.aux("via"),
         archive = t.aux("archive"),
     )

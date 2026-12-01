@@ -9,12 +9,34 @@ use serde::{Deserialize, Serialize};
 use tokio_postgres::{Client, Transaction};
 use tracing::{info, warn};
 
+use super::copy::{check_archive, check_source};
 use super::prepare::{no_truncate_sql, now, trigger_fn};
 use super::rules::Kind;
 use super::{
     LOCK_TIMEOUT, Meta, Mode, Target, connect, exists, ident, is_lock_error, literal, lock_job,
     meta, need, refuse, state_get, state_set,
 };
+
+/// Runs `once` until it gets its locks, at most `attempts` times.
+macro_rules! retry_locks {
+    ($what:expr, $attempts:expr, $once:expr) => {{
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match $once.await {
+                Ok(v) => break Ok(v),
+                Err(e) if is_lock_error(&e) && attempt < $attempts => {
+                    warn!(
+                        "{}: tables busy, trying again in 5 s ({attempt}/{})",
+                        $what, $attempts
+                    );
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    }};
+}
 
 /// Log rows applied per catch-up transaction.
 const BATCH: i64 = 10_000;
@@ -219,6 +241,15 @@ async fn apply_batch(
         &[&keys],
     )
     .await?;
+    if m.mode == Mode::DropDuplicates {
+        // The row is kept as it is now (or gone): a via saved when the copy
+        // dropped an earlier version no longer applies.
+        tx.execute(
+            &format!("DELETE FROM {} WHERE uri = ANY($1::text[])", t.aux("via")),
+            &[&keys],
+        )
+        .await?;
+    }
     tx.execute(
         &format!("DELETE FROM {} WHERE id = ANY($1)", t.aux("log")),
         &[&ids],
@@ -251,6 +282,7 @@ pub async fn catch_up(url: &str, t: &Target) -> Result<u64> {
     need(c, t, "copy_done", "copy").await?;
     need(c, t, "indexes_done", "build-indexes").await?;
     refuse(c, t, "swapped", "already swapped").await?;
+    check_source(c, t).await?;
     let started = Instant::now();
     let n = drain(c, t, &m).await?;
     info!(
@@ -305,10 +337,17 @@ fn sync_triggers_sql(t: &Target, m: &Meta) -> String {
         .filter(|c| **c != m.key)
         .map(|c| format!("{0} = EXCLUDED.{0}", ident(c)))
         .collect();
+    // For record: never overwrite a newer version in the old table with an
+    // older one (an old write to a URI the new table dropped).
+    let newer = if m.mode == Mode::DropDuplicates {
+        format!(" WHERE {old}.rev IS NULL OR EXCLUDED.rev IS NULL OR {old}.rev <= EXCLUDED.rev")
+    } else {
+        String::new()
+    };
     let on_conflict = if set.is_empty() {
         "NOTHING".to_owned()
     } else {
-        format!("UPDATE SET {}", set.join(", "))
+        format!("UPDATE SET {}{newer}", set.join(", "))
     };
     let upsert = format!(
         "INSERT INTO {old} ({cols}) SELECT {cols} FROM rw_new ON CONFLICT ({key}) DO {on_conflict};"
@@ -345,7 +384,12 @@ fn sync_triggers_sql(t: &Target, m: &Meta) -> String {
     if m.mode == Mode::DropDuplicates {
         sql.push_str(&trigger_fn(
             &t.aux("sync_own_del"),
-            &format!("DELETE FROM {old} o USING rw_old x WHERE o.uri = x.uri;"),
+            // Only what the new table doesn't hold: a row it keeps is deleted
+            // there (and so here) by the indexer, or stays in both.
+            &format!(
+                "DELETE FROM {old} o USING rw_old x WHERE o.uri = x.uri \
+                 AND NOT EXISTS (SELECT 1 FROM {cur} n WHERE n.uri = o.uri);"
+            ),
         ));
         for kind in Kind::ALL {
             let _ = writeln!(
@@ -361,7 +405,10 @@ fn sync_triggers_sql(t: &Target, m: &Meta) -> String {
     sql
 }
 
-fn drop_sync_triggers_sql(t: &Target, m: &Meta, on: &str) -> String {
+/// Drops the sync triggers on the swapped-in table. The own tables' triggers
+/// are only disabled here: dropping one needs an ACCESS EXCLUSIVE lock on its
+/// table, which [`drop_own_triggers`] takes later, one table at a time.
+fn drop_sync_triggers_sql(t: &Target, m: &Meta, on: &str, own_present: &[Kind]) -> String {
     let mut sql = String::new();
     for trg in ["sync_ins", "sync_upd", "sync_del", "no_truncate"] {
         let _ = writeln!(
@@ -371,25 +418,72 @@ fn drop_sync_triggers_sql(t: &Target, m: &Meta, on: &str) -> String {
         );
     }
     if m.mode == Mode::DropDuplicates {
-        for kind in Kind::ALL {
+        for kind in own_present {
             let _ = writeln!(
                 sql,
-                "DROP TRIGGER IF EXISTS {} ON {};",
-                ident(&t.aux_name("sync_del")),
-                t.q(kind.own_table())
+                "ALTER TABLE {} DISABLE TRIGGER {};",
+                t.q(kind.own_table()),
+                ident(&t.aux_name("sync_del"))
             );
         }
     }
-    for f in [
-        "sync_ins",
-        "sync_upd",
-        "sync_del",
-        "sync_own_del",
-        "no_truncate",
-    ] {
+    for f in ["sync_ins", "sync_upd", "sync_del", "no_truncate"] {
         let _ = writeln!(sql, "DROP FUNCTION IF EXISTS {}();", t.aux(f));
     }
     sql
+}
+
+/// The own tables that still carry the delete trigger.
+async fn own_triggers(c: &Client, t: &Target) -> Result<Vec<Kind>> {
+    let mut out = Vec::new();
+    for kind in Kind::ALL {
+        let n: i64 = c
+            .query_one(
+                "SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass($1) AND tgname = $2",
+                &[&t.q(kind.own_table()), &t.aux_name("sync_del")],
+            )
+            .await?
+            .get(0);
+        if n > 0 {
+            out.push(kind);
+        }
+    }
+    Ok(out)
+}
+
+/// Drops the own tables' delete triggers, each in its own short
+/// transaction, so that no other lock is held while waiting. A table that
+/// stays busy keeps its trigger (disabled); `abort` or `cleanup` try again.
+async fn drop_own_triggers(c: &mut Client, t: &Target, attempts: u32) -> Result<bool> {
+    let mut all = true;
+    for kind in own_triggers(c, t).await? {
+        let sql = format!(
+            "SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'; DROP TRIGGER IF EXISTS {} ON {};",
+            ident(&t.aux_name("sync_del")),
+            t.q(kind.own_table())
+        );
+        let r: Result<()> = retry_locks!("drop own-table trigger", attempts, async {
+            let tx = c.transaction().await?;
+            tx.batch_execute(&sql).await?;
+            tx.commit().await?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            warn!(
+                "{} is busy; its disabled trigger stays for now: {e:#}",
+                kind.own_table()
+            );
+            all = false;
+        }
+    }
+    if all {
+        c.batch_execute(&format!(
+            "DROP FUNCTION IF EXISTS {}()",
+            t.aux("sync_own_del")
+        ))
+        .await?;
+    }
+    Ok(all)
 }
 
 /// Takes the locks (own tables first, then the table itself), with
@@ -414,27 +508,6 @@ async fn lock_tables(tx: &Transaction<'_>, t: &Target, m: &Meta, tables: &[Strin
     Ok(())
 }
 
-/// Runs `once` until it gets its locks, at most `attempts` times.
-macro_rules! retry_locks {
-    ($what:expr, $attempts:expr, $once:expr) => {{
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match $once.await {
-                Ok(v) => break Ok(v),
-                Err(e) if is_lock_error(&e) && attempt < $attempts => {
-                    warn!(
-                        "{}: tables busy, trying again in 5 s ({attempt}/{})",
-                        $what, $attempts
-                    );
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                Err(e) => break Err(e),
-            }
-        }
-    }};
-}
-
 /// Applies the log, then in one short transaction under lock: the rest of
 /// the log, the renames and the sync triggers.
 pub async fn swap(url: &str, t: &Target, lock_attempts: u32) -> Result<()> {
@@ -446,6 +519,10 @@ pub async fn swap(url: &str, t: &Target, lock_attempts: u32) -> Result<()> {
     need(c, t, "indexes_done", "build-indexes").await?;
     need(c, t, "frozen", "freeze").await?;
     refuse(c, t, "swapped", "already swapped").await?;
+    check_source(c, t).await?;
+    if m.mode == Mode::DropDuplicates {
+        check_archive(c, t).await?;
+    }
     let names = index_names(c, t).await?;
     let n = drain(c, t, &m).await?;
     info!("swap: caught up {n} logged changes; taking the locks");
@@ -501,8 +578,14 @@ pub async fn swap_back(url: &str, t: &Target, lock_attempts: u32) -> Result<()> 
     refuse(c, t, "swapped_back", "already swapped back").await?;
     refuse(c, t, "dropped_old", "the old table is dropped").await?;
     let names = index_names(c, t).await?;
-    let r: Result<()> = retry_locks!("swap-back", lock_attempts, swap_back_once(c, t, &m, &names));
+    let own = own_triggers(c, t).await?;
+    let r: Result<()> = retry_locks!(
+        "swap-back",
+        lock_attempts,
+        swap_back_once(c, t, &m, &names, &own)
+    );
     r?;
+    drop_own_triggers(c, t, lock_attempts).await?;
     info!(
         "swap-back: {} is the original table again; `abort` drops {}",
         t.table,
@@ -511,10 +594,16 @@ pub async fn swap_back(url: &str, t: &Target, lock_attempts: u32) -> Result<()> 
     Ok(())
 }
 
-async fn swap_back_once(c: &mut Client, t: &Target, m: &Meta, names: &[IndexName]) -> Result<()> {
+async fn swap_back_once(
+    c: &mut Client,
+    t: &Target,
+    m: &Meta,
+    names: &[IndexName],
+    own: &[Kind],
+) -> Result<()> {
     let tx = c.transaction().await?;
     lock_tables(&tx, t, m, &[t.source(), t.q(&t.old_name())]).await?;
-    let mut sql = drop_sync_triggers_sql(t, m, &t.source());
+    let mut sql = drop_sync_triggers_sql(t, m, &t.source(), own);
     let to_new: Vec<(&str, &str)> = names
         .iter()
         .map(|n| (n.orig.as_str(), n.new.as_str()))
@@ -554,22 +643,24 @@ pub async fn drop_old(url: &str, t: &Target, window_days: i32, lock_attempts: u3
     if open {
         bail!("the safety window runs until {ends}");
     }
-    let r: Result<()> = retry_locks!("drop-old", lock_attempts, drop_old_once(c, t, &m));
+    check_archive(c, t).await?;
+    let own = own_triggers(c, t).await?;
+    let r: Result<()> = retry_locks!("drop-old", lock_attempts, drop_old_once(c, t, &m, &own));
     r?;
+    drop_own_triggers(c, t, lock_attempts).await?;
     info!("drop-old: {} is dropped", t.old_name());
     Ok(())
 }
 
-async fn drop_old_once(c: &mut Client, t: &Target, m: &Meta) -> Result<()> {
+async fn drop_old_once(c: &mut Client, t: &Target, m: &Meta, own: &[Kind]) -> Result<()> {
     let tx = c.transaction().await?;
     lock_tables(&tx, t, m, &[t.source(), t.q(&t.old_name())]).await?;
-    let mut sql = drop_sync_triggers_sql(t, m, &t.source());
+    let mut sql = drop_sync_triggers_sql(t, m, &t.source(), own);
     let _ = writeln!(
         sql,
-        "DROP TABLE {};\nDROP TABLE IF EXISTS {};\nDROP TABLE IF EXISTS {};",
+        "DROP TABLE {};\nDROP TABLE IF EXISTS {};",
         t.q(&t.old_name()),
-        t.aux("log"),
-        t.aux("untyped")
+        t.aux("log")
     );
     tx.batch_execute(&sql).await?;
     state_set(&tx, t, "dropped_old", &now(&tx).await?).await?;
@@ -588,6 +679,9 @@ pub async fn abort(url: &str, t: &Target, lock_attempts: u32) -> Result<()> {
     if swapped && !back {
         bail!("{} is swapped: run `swap-back` first", t.table);
     }
+    if !drop_own_triggers(c, t, lock_attempts).await? {
+        bail!("an own table stays busy; run abort again later");
+    }
     let r: Result<()> = retry_locks!("abort", lock_attempts, abort_once(c, t));
     r?;
     info!(
@@ -603,9 +697,7 @@ async fn abort_once(c: &mut Client, t: &Target) -> Result<()> {
         .await?;
     let mut sql = drop_log_triggers_sql(t, &t.source());
     let _ = writeln!(sql, "DROP TABLE IF EXISTS {};", t.q(&t.new_name()));
-    for part in [
-        "log", "chunk", "slice", "untyped", "via", "archive", "state",
-    ] {
+    for part in ["log", "chunk", "slice", "via", "archive", "state"] {
         let _ = writeln!(sql, "DROP TABLE IF EXISTS {};", t.aux(part));
     }
     tx.batch_execute(&sql).await?;
@@ -620,6 +712,9 @@ pub async fn cleanup(url: &str, t: &Target, drop_via: bool) -> Result<()> {
     let mut conn = connect(url).await?;
     let c = &mut conn;
     need(c, t, "dropped_old", "drop-old").await?;
+    if !drop_own_triggers(c, t, 10).await? {
+        bail!("an own table stays busy; run cleanup again later");
+    }
     if exists(c, &t.aux("via")).await? && !drop_via {
         bail!(
             "{} still exists: move its vias into the own tables first, then pass --drop-via",

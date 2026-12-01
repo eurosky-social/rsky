@@ -7,10 +7,9 @@ use tokio_postgres::Client;
 
 use super::{Target, exists};
 
-const STAGES: [&str; 11] = [
+const STAGES: [&str; 10] = [
     "triggers_at",
     "prepared_at",
-    "untyped_done",
     "copy_started",
     "copy_done",
     "indexes_done",
@@ -53,23 +52,6 @@ pub async fn status(c: &Client, t: &Target) -> Result<String> {
         if let Some(v) = get(stage) {
             let _ = writeln!(out, "  {stage:<14} {v}");
         }
-    }
-
-    if exists(c, &t.aux("slice")).await? {
-        let r = c
-            .query_one(
-                &format!(
-                    "SELECT count(*) FILTER (WHERE done_at IS NOT NULL), count(*), coalesce(sum(found), 0)::bigint FROM {}",
-                    t.aux("slice")
-                ),
-                &[],
-            )
-            .await?;
-        let (done, total, found): (i64, i64, i64) = (r.get(0), r.get(1), r.get(2));
-        let _ = writeln!(
-            out,
-            "key ranges: {done} of {total} read, {found} rows without an own-table row"
-        );
     }
 
     if exists(c, &t.aux("chunk")).await? {

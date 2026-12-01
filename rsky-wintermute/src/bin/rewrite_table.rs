@@ -13,12 +13,10 @@
 //! ```text
 //! rewrite_table dry-run                              # read-only sample counts
 //! rewrite_table prepare --tablespace appview_32k     # triggers, new table, helpers
-//! rewrite_table untyped                              # rows without an own-table row
 //! rewrite_table copy --archive-dir /data/archive     # 1–3 days
 //! rewrite_table build-indexes
 //! rewrite_table freeze
 //! rewrite_table catch-up
-//! rewrite_table untyped --recheck                    # optional: own rows that went away
 //! rewrite_table verify --sample-ranges 20
 //! rewrite_table swap                                 # seconds under lock
 //! rewrite_table verify --sample-ranges 20            # during the safety window
@@ -89,14 +87,6 @@ enum Command {
         fillfactor: Option<u8>,
         #[arg(long, default_value_t = 30)]
         lock_attempts: u32,
-    },
-    /// Finds the like, repost, follow and block rows without an own-table row.
-    Untyped {
-        #[arg(long, default_value_t = 4)]
-        workers: usize,
-        /// Look again after the copy; new finds go into the change log.
-        #[arg(long)]
-        recheck: bool,
     },
     /// Copies the chunks not done yet.
     Copy {
@@ -229,10 +219,6 @@ async fn main() -> Result<()> {
                 lock_attempts,
             };
             rewrite::prepare(url, &t, &o).await?;
-        }
-        Command::Untyped { workers, recheck } => {
-            let n = rewrite::find_untyped(url, &t, workers, recheck).await?;
-            println!("rows without an own-table row (new this run): {n}");
         }
         Command::Copy {
             workers,

@@ -1,6 +1,13 @@
-//! Stage 3: the copy, one chunk of pages per short transaction.
+//! Stage 2: the copy, one chunk of pages per short transaction.
+//!
+//! Each chunk runs in one REPEATABLE READ transaction, so everything it
+//! decides comes from one snapshot: the chunk's rows (minus keys in the
+//! change log), and the own-table rows of the candidates (same URI, and the
+//! CID compared). A table rewrite (VACUUM FULL, CLUSTER, `pg_repack`) moves
+//! rows between pages; the chunk checks the table's file afterwards and
+//! stops the run if it changed, since page ranges no longer mean anything.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,10 +19,10 @@ use color_eyre::eyre::{bail, eyre};
 use futures::{TryStreamExt, pin_mut};
 use tokio_postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutRow, BinaryCopyOutStream};
 use tokio_postgres::types::{Json, Type};
-use tokio_postgres::{Client, GenericClient};
+use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
 use tracing::{info, warn};
 
-use super::rules::{self, Keep};
+use super::rules::{self, Keep, Kind, Via};
 use super::{
     Meta, Mode, RawJsonb, Target, archive, connect, ident, lock_job, meta, need, refuse, state_get,
     state_set,
@@ -34,6 +41,9 @@ pub const RECORD_TYPES: [Type; 8] = [
 ];
 
 pub const RECORD_SELECT: &str = "uri, cid, did, json, \"indexedAt\", \"takedownRef\", tags, rev";
+
+/// URIs per own-table lookup.
+const LOOKUP_BATCH: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct ArchiveOpts {
@@ -64,7 +74,7 @@ pub struct CopyReport {
     pub kept: u64,
     pub dropped: u64,
     pub via: u64,
-    /// Every chunk is done.
+    /// Every chunk is done and the archive is complete.
     pub finished: bool,
 }
 
@@ -116,6 +126,173 @@ impl RecordRow {
             ],
         );
     }
+
+    /// Bytes of the values.
+    #[must_use]
+    pub fn value_bytes(&self) -> u64 {
+        (self.uri.len()
+            + self.cid.len()
+            + self.did.len()
+            + self.json.len()
+            + self.indexed_at.len()
+            + self.takedown.as_ref().map_or(0, String::len)
+            + self.tags.as_ref().map_or(0, |t| t.0.len())
+            + self.rev.as_ref().map_or(0, String::len)) as u64
+    }
+}
+
+/// A chunk's rows, sorted by the rules.
+#[derive(Debug, Default)]
+pub struct Sorted {
+    /// Kept rows, with their kind (if one of the four) and the reason.
+    pub kept: Vec<(RecordRow, Option<Kind>, Keep)>,
+    /// Dropped rows, with their kind and `via`.
+    pub dropped: Vec<(RecordRow, Kind, Option<Via>)>,
+    /// Own-table URIs looked up.
+    pub lookups: u64,
+}
+
+/// Reads the rows of pages `[first, end)`, leaving out keys in the change
+/// log when `skip_logged`.
+pub async fn read_chunk(
+    tx: &Transaction<'_>,
+    t: &Target,
+    first: i64,
+    end: i64,
+    skip_logged: bool,
+) -> Result<Vec<RecordRow>> {
+    let logged = if skip_logged {
+        format!(
+            " AND NOT EXISTS (SELECT 1 FROM {} l WHERE l.key = r.uri::text)",
+            t.aux("log")
+        )
+    } else {
+        String::new()
+    };
+    let out = format!(
+        "COPY (SELECT {RECORD_SELECT} FROM {} r WHERE r.ctid >= '({first},0)'::tid \
+         AND r.ctid < '({end},0)'::tid{logged}) TO STDOUT (FORMAT binary)",
+        t.source()
+    );
+    let stream = tx.copy_out(&out).await?;
+    let rows = BinaryCopyOutStream::new(stream, &RECORD_TYPES);
+    pin_mut!(rows);
+    let mut out = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        out.push(RecordRow::read(&row)?);
+    }
+    Ok(out)
+}
+
+/// Applies the rules: the shape in Rust, then the own-table rows of the
+/// candidates, looked up in the transaction's snapshot. A candidate is
+/// dropped only if its own table has the same URI with the same CID.
+pub async fn sort_rows(tx: &Transaction<'_>, t: &Target, rows: Vec<RecordRow>) -> Result<Sorted> {
+    let mut sorted = Sorted::default();
+    let mut candidates: BTreeMap<Kind, Vec<(RecordRow, Option<Via>)>> = BTreeMap::new();
+    for r in rows {
+        match rules::shape(&r.uri, &r.json, r.takedown.is_some(), r.tags.is_some()) {
+            Err(reason) => {
+                let kind = rules::kind_of(&r.uri);
+                sorted.kept.push((r, kind, reason));
+            }
+            Ok(c) => candidates.entry(c.kind).or_default().push((r, c.via)),
+        }
+    }
+    for (kind, rows) in candidates {
+        let mut held: HashMap<String, String> = HashMap::with_capacity(rows.len());
+        for batch in rows.chunks(LOOKUP_BATCH) {
+            let uris: Vec<&str> = batch.iter().map(|(r, _)| r.uri.as_str()).collect();
+            sorted.lookups += uris.len() as u64;
+            let found = tx
+                .query(
+                    &format!(
+                        "SELECT uri::text, cid::text FROM {} WHERE uri = ANY($1::text[])",
+                        t.q(kind.own_table())
+                    ),
+                    &[&uris],
+                )
+                .await?;
+            held.extend(found.iter().map(|row| (row.get(0), row.get(1))));
+        }
+        for (r, via) in rows {
+            match held.get(&r.uri) {
+                Some(cid) if *cid == r.cid => sorted.dropped.push((r, kind, via)),
+                Some(_) => sorted.kept.push((r, Some(kind), Keep::CidDiffers)),
+                None => sorted.kept.push((r, Some(kind), Keep::NoOwnRow)),
+            }
+        }
+    }
+    Ok(sorted)
+}
+
+/// A chunk transaction: one snapshot for everything it reads.
+pub async fn chunk_transaction(c: &mut Client, read_only: bool) -> Result<Transaction<'_>> {
+    Ok(c.build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(read_only)
+        .start()
+        .await?)
+}
+
+/// Fails if the source was rewritten since `prepare` (its rows moved
+/// between pages) or its columns differ from the new table's.
+pub async fn check_source(c: &(impl GenericClient + Sync), t: &Target) -> Result<()> {
+    let at_prepare = need(c, t, "filenode", "prepare").await?;
+    let current: String = c
+        .query_one(
+            "SELECT pg_relation_filenode(to_regclass($1))::text",
+            &[&t.source()],
+        )
+        .await?
+        .get(0);
+    if current != at_prepare {
+        bail!(
+            "{} was rewritten after prepare (VACUUM FULL, CLUSTER or pg_repack): its rows moved \
+             between pages, so the copy is no longer complete. Run `abort` and start over",
+            t.table
+        );
+    }
+    let columns = "SELECT array_agg(attname::text || ' ' || format_type(atttypid, atttypmod) || ' ' || \
+                   attgenerated::text ORDER BY attnum) FROM pg_attribute \
+                   WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped";
+    let source_columns: Vec<String> = c.query_one(columns, &[&t.source()]).await?.get(0);
+    let new_columns: Option<Vec<String>> =
+        c.query_one(columns, &[&t.q(&t.new_name())]).await?.get(0);
+    if new_columns.is_some_and(|n| n != source_columns) {
+        bail!(
+            "{}'s columns changed after prepare: run `abort` and start over",
+            t.table
+        );
+    }
+    Ok(())
+}
+
+/// Fails unless every dropped row of every done chunk is in a closed,
+/// registered archive segment.
+pub async fn check_archive(c: &(impl GenericClient + Sync), t: &Target) -> Result<()> {
+    let row = c
+        .query_one(
+            &format!(
+                "SELECT count(*) FILTER (WHERE c.dropped > 0 AND a.file IS NULL), \
+                        coalesce(sum(c.dropped), 0)::bigint, \
+                        (SELECT coalesce(sum(rows), 0)::bigint FROM {archive}) \
+                 FROM {chunk} c LEFT JOIN {archive} a ON a.file = c.archive_file \
+                 WHERE c.done_at IS NOT NULL",
+                chunk = t.aux("chunk"),
+                archive = t.aux("archive"),
+            ),
+            &[],
+        )
+        .await?;
+    let (unarchived, dropped, archived): (i64, i64, i64) = (row.get(0), row.get(1), row.get(2));
+    if unarchived > 0 || dropped != archived {
+        bail!(
+            "the archive is incomplete: {unarchived} done chunks with dropped rows have no closed segment; \
+             {dropped} rows dropped, {archived} in closed segments"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone)]
@@ -125,13 +302,6 @@ struct Counts {
     dropped: u64,
     via: u64,
     reasons: BTreeMap<&'static str, u64>,
-}
-
-impl Counts {
-    fn keep(&mut self, reason: Keep) {
-        self.kept += 1;
-        *self.reasons.entry(reason.name()).or_default() += 1;
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,11 +325,11 @@ struct Shared {
     url: String,
     t: Target,
     m: Meta,
-    untyped: HashSet<String>,
     queue: Mutex<VecDeque<Chunk>>,
     stop: Arc<AtomicBool>,
     stop_file: Option<PathBuf>,
     archive: Option<ArchiveOpts>,
+    run: String,
     seq: Arc<AtomicU64>,
     manifest: tokio::sync::Mutex<()>,
     progress: Progress,
@@ -183,8 +353,8 @@ pub async fn copy(
     o: &CopyOpts,
     stop: Arc<AtomicBool>,
 ) -> Result<CopyReport> {
-    let control = connect(url).await?;
     let _lock = lock_job(url, t).await?;
+    let control = connect(url).await?;
     let m = meta(&control, t).await?;
     refuse(&control, t, "swapped", "already swapped").await?;
     if state_get(&control, t, "copy_done").await?.is_some() {
@@ -194,17 +364,9 @@ pub async fn copy(
             ..CopyReport::default()
         });
     }
-    let mut untyped = HashSet::new();
-    if m.mode == Mode::DropDuplicates {
-        need(&control, t, "untyped_done", "untyped").await?;
-        if o.archive.is_none() {
-            bail!("the drop rules need an archive directory");
-        }
-        let rows = control
-            .query(&format!("SELECT uri FROM {}", t.aux("untyped")), &[])
-            .await?;
-        untyped = rows.iter().map(|r| r.get(0)).collect();
-        info!("copy: {} URIs without an own-table row stay", untyped.len());
+    check_source(&control, t).await?;
+    if m.mode == Mode::DropDuplicates && o.archive.is_none() {
+        bail!("the drop rules need an archive directory");
     }
     if state_get(&control, t, "copy_started").await?.is_none() {
         state_set(
@@ -216,19 +378,17 @@ pub async fn copy(
         .await?;
     }
     let manifest = tokio::sync::Mutex::new(());
-    let mut seq = 0;
     if let Some(a) = &o.archive {
         std::fs::create_dir_all(&a.dir)?;
         recover(&control, t, &a.dir, &manifest).await?;
-        seq = archive::max_seq(&a.dir, &t.archive_prefix())?;
-        let files = control
-            .query(&format!("SELECT file FROM {}", t.aux("archive")), &[])
-            .await?;
-        for row in files {
-            let file: String = row.get(0);
-            seq = seq.max(archive::seq_of(&t.archive_prefix(), &file).unwrap_or(0));
-        }
     }
+    let run: String = control
+        .query_one(
+            "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISSUS')",
+            &[],
+        )
+        .await?
+        .get(0);
     let mut todo: VecDeque<Chunk> = control
         .query(
             &format!(
@@ -250,7 +410,7 @@ pub async fn copy(
     }
     let todo_pages: i64 = todo.iter().map(|c| c.end - c.first).sum();
     info!(
-        "copy: {} chunks ({todo_pages} pages) with {} workers",
+        "copy: run {run}, {} chunks ({todo_pages} pages) with {} workers",
         todo.len(),
         o.workers
     );
@@ -258,13 +418,13 @@ pub async fn copy(
     let shared = Arc::new(Shared {
         url: url.to_owned(),
         t: t.clone(),
-        m,
-        untyped,
+        m: m.clone(),
         queue: Mutex::new(todo),
         stop,
         stop_file: o.stop_file.clone(),
         archive: o.archive.clone(),
-        seq: Arc::new(AtomicU64::new(seq)),
+        run,
+        seq: Arc::new(AtomicU64::new(0)),
         manifest,
         progress: Progress::default(),
     });
@@ -302,6 +462,9 @@ pub async fn copy(
         .await?
         .get(0);
     if left == 0 {
+        if m.mode == Mode::DropDuplicates {
+            check_archive(&control, t).await?;
+        }
         state_set(
             &control,
             t,
@@ -360,7 +523,7 @@ async fn worker(sh: &Shared) -> Result<()> {
     // log's statistics say.
     c.batch_execute(&format!(
         "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_hashjoin = off; \
-         SET enable_mergejoin = off; SET synchronous_commit = off; SET temp_tablespaces = {}",
+         SET enable_mergejoin = off; SET temp_tablespaces = {}",
         ident(&sh.m.tablespace)
     ))
     .await?;
@@ -368,6 +531,7 @@ async fn worker(sh: &Shared) -> Result<()> {
         archive::Writer::new(
             a.dir.clone(),
             sh.t.archive_prefix(),
+            sh.run.clone(),
             a.segment_bytes,
             a.level,
             Arc::clone(&sh.seq),
@@ -442,8 +606,8 @@ fn tid_range(chunk: Chunk) -> String {
     )
 }
 
-/// One chunk under the drop rules: read in one statement, sort in Rust,
-/// write the kept rows, the vias and the archive frame, mark the chunk done.
+/// One chunk under the drop rules: read and look up in one snapshot, write
+/// the kept rows, the vias and the archive frame, mark the chunk done.
 async fn copy_drop(
     c: &mut Client,
     sh: &Shared,
@@ -452,41 +616,30 @@ async fn copy_drop(
 ) -> Result<Counts> {
     let started = Instant::now();
     let t = &sh.t;
-    let tx = c.transaction().await?;
-    let out = format!(
-        "COPY (SELECT {RECORD_SELECT} FROM {src} r WHERE {range} \
-         AND NOT EXISTS (SELECT 1 FROM {log} l WHERE l.key = r.uri::text)) TO STDOUT (FORMAT binary)",
-        src = t.source(),
-        range = tid_range(chunk),
-        log = t.aux("log"),
-    );
-    let stream = tx.copy_out(&out).await?;
-    let rows = BinaryCopyOutStream::new(stream, &RECORD_TYPES);
-    pin_mut!(rows);
-    let mut counts = Counts::default();
-    let mut kept = Vec::new();
-    let mut vias = Vec::new();
+    let tx = chunk_transaction(c, false).await?;
+    let rows = read_chunk(&tx, t, chunk.first, chunk.end, true).await?;
+    // After the read, which holds a lock until the commit: a rewrite that
+    // finished before it shows here, a later one waits for us.
+    check_source(&tx, t).await?;
+    let sorted = sort_rows(&tx, t, rows).await?;
+    let mut counts = Counts {
+        rows: (sorted.kept.len() + sorted.dropped.len()) as u64,
+        dropped: sorted.dropped.len() as u64,
+        ..Counts::default()
+    };
+    let mut kept = Vec::with_capacity(sorted.kept.len());
+    for (r, _, reason) in sorted.kept {
+        counts.kept += 1;
+        *counts.reasons.entry(reason.name()).or_default() += 1;
+        kept.push(r);
+    }
     let mut csv = Vec::new();
-    while let Some(row) = rows.try_next().await? {
-        let r = RecordRow::read(&row)?;
-        counts.rows += 1;
-        match rules::shape(&r.uri, &r.json, r.takedown.is_some(), r.tags.is_some()) {
-            Err(reason) => {
-                counts.keep(reason);
-                kept.push(r);
-            }
-            Ok(_) if sh.untyped.contains(&r.uri) => {
-                counts.keep(Keep::NoOwnRow);
-                kept.push(r);
-            }
-            Ok(candidate) => {
-                counts.dropped += 1;
-                r.csv(&mut csv);
-                if let Some(via) = candidate.via {
-                    counts.via += 1;
-                    vias.push((r.uri, candidate.kind.name(), via));
-                }
-            }
+    let mut vias = Vec::new();
+    for (r, kind, via) in &sorted.dropped {
+        r.csv(&mut csv);
+        if let Some(via) = via {
+            counts.via += 1;
+            vias.push((r.uri.as_str(), kind.name(), via));
         }
     }
     write_records(&tx, &t.q(&t.new_name()), &kept).await?;
@@ -517,11 +670,7 @@ async fn copy_drop(
     Ok(counts)
 }
 
-pub async fn write_records(
-    c: &tokio_postgres::Transaction<'_>,
-    table: &str,
-    rows: &[RecordRow],
-) -> Result<()> {
+pub async fn write_records(c: &Transaction<'_>, table: &str, rows: &[RecordRow]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -555,7 +704,7 @@ async fn copy_keep(c: &mut Client, sh: &Shared, chunk: Chunk) -> Result<Counts> 
     let started = Instant::now();
     let t = &sh.t;
     let cols = sh.m.column_list();
-    let tx = c.transaction().await?;
+    let tx = chunk_transaction(c, false).await?;
     let n: i64 = tx
         .query_one(
             &format!(
@@ -572,6 +721,7 @@ async fn copy_keep(c: &mut Client, sh: &Shared, chunk: Chunk) -> Result<Counts> 
         )
         .await?
         .get(0);
+    check_source(&tx, t).await?;
     let n = u64::try_from(n)?;
     let counts = Counts {
         rows: n,
@@ -622,14 +772,39 @@ async fn finish_chunk(
 }
 
 /// Brings the unfinished segments of an earlier run into order: cut each
-/// back to its last committed chunk and close it.
+/// back to its last committed chunk and close it. Fails if a committed
+/// chunk's segment is neither closed nor here.
 async fn recover(
     c: &Client,
     t: &Target,
     dir: &Path,
     manifest: &tokio::sync::Mutex<()>,
 ) -> Result<()> {
-    for name in archive::part_files(dir, &t.archive_prefix())? {
+    let parts = archive::part_files(dir, &t.archive_prefix())?;
+    let open: Vec<String> = c
+        .query(
+            &format!(
+                "SELECT DISTINCT c.archive_file FROM {chunk} c LEFT JOIN {archive} a ON a.file = c.archive_file \
+                 WHERE c.done_at IS NOT NULL AND c.archive_file IS NOT NULL AND a.file IS NULL",
+                chunk = t.aux("chunk"),
+                archive = t.aux("archive"),
+            ),
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    for name in &open {
+        if !parts.contains(name) {
+            bail!(
+                "{name}.part holds rows of committed chunks but isn't in {}: was the run started with another \
+                 --archive-dir? Without it the archive is incomplete",
+                dir.display()
+            );
+        }
+    }
+    for name in parts {
         let registered = c
             .query_opt(
                 &format!(

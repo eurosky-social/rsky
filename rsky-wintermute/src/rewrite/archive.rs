@@ -1,13 +1,15 @@
 //! The archive of dropped rows: zstd-compressed CSV segments of about 1 GB.
 //!
 //! Each worker appends one zstd frame per chunk to its open segment,
-//! `<prefix>-<seq>.csv.zst.part`, and syncs it before the chunk commits; the
-//! chunk's row records the file and the end offset. A segment that reaches
-//! its size is closed: its checksum goes into the database, then it is
-//! renamed to `<prefix>-<seq>.csv.zst`, which is the signal for the uploader
-//! (`rclone move`) to take it. After a crash, a `.part` file is cut back to
-//! the end of its last committed chunk, so the archive holds every dropped
-//! row of every committed chunk exactly once.
+//! `<prefix>-<run>-<seq>.csv.zst.part`, and syncs it before the chunk
+//! commits; the chunk's row records the file and the end offset. `<run>` is
+//! the start time of the copy run to the microsecond, so no two runs ever
+//! write the same name and the uploader never overwrites a file. A segment
+//! that reaches its size is closed: its checksum goes into the database,
+//! then it is renamed to `<prefix>-<run>-<seq>.csv.zst`, which is the signal
+//! for the uploader (`rclone move`) to take it. After a crash, a `.part`
+//! file is cut back to the end of its last committed chunk, so the archive
+//! holds every dropped row of every committed chunk exactly once.
 //!
 //! The CSV has the columns of `record` in table order and loads back with
 //! `zstd -dc <file> | psql -c "COPY record (uri, cid, did, json,
@@ -45,29 +47,17 @@ pub fn csv_line(buf: &mut Vec<u8>, fields: &[Option<&str>]) {
     buf.push(b'\n');
 }
 
-/// The segment file name for a sequence number.
+/// The segment file name for a run and a sequence number.
 #[must_use]
-pub fn segment_name(prefix: &str, seq: u64) -> String {
-    format!("{prefix}-{seq:06}{SUFFIX}")
+pub fn segment_name(prefix: &str, run: &str, seq: u64) -> String {
+    format!("{prefix}-{run}-{seq:06}{SUFFIX}")
 }
 
-/// The sequence number in a segment file name.
+/// Whether a file name (with or without `.part`) is a segment of `prefix`.
 #[must_use]
-pub fn seq_of(prefix: &str, file: &str) -> Option<u64> {
-    let rest = file.strip_prefix(prefix)?.strip_prefix('-')?;
-    let rest = rest.strip_suffix(PART).unwrap_or(rest);
-    rest.strip_suffix(SUFFIX)?.parse().ok()
-}
-
-/// The highest sequence number among this prefix's files in `dir`.
-pub fn max_seq(dir: &Path, prefix: &str) -> io::Result<u64> {
-    let mut max = 0;
-    for entry in fs::read_dir(dir)? {
-        if let Some(seq) = entry?.file_name().to_str().and_then(|f| seq_of(prefix, f)) {
-            max = max.max(seq);
-        }
-    }
-    Ok(max)
+pub fn is_segment(prefix: &str, file: &str) -> bool {
+    let base = file.strip_suffix(PART).unwrap_or(file);
+    base.ends_with(SUFFIX) && base.starts_with(&format!("{prefix}-"))
 }
 
 /// Names (without `.part`) of this prefix's unfinished segments.
@@ -76,7 +66,7 @@ pub fn part_files(dir: &Path, prefix: &str) -> io::Result<Vec<String>> {
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
         let base = name.to_str().and_then(|n| n.strip_suffix(PART));
-        if let Some(base) = base.filter(|b| seq_of(prefix, b).is_some()) {
+        if let Some(base) = base.filter(|b| is_segment(prefix, b)) {
             out.push(base.to_owned());
         }
     }
@@ -92,7 +82,7 @@ pub fn pending_bytes(dir: &Path, prefix: &str) -> io::Result<u64> {
         let name = entry.file_name();
         if name
             .to_str()
-            .is_some_and(|n| n.ends_with(SUFFIX) && seq_of(prefix, n).is_some())
+            .is_some_and(|n| n.ends_with(SUFFIX) && is_segment(prefix, n))
         {
             total += entry.metadata()?.len();
         }
@@ -104,9 +94,17 @@ fn part_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{PART}"))
 }
 
-/// Cuts an unfinished segment back to `len` bytes.
+/// Cuts an unfinished segment back to `len` bytes. Fails if it is shorter:
+/// then frames of committed chunks are missing.
 pub fn truncate_part(dir: &Path, name: &str, len: u64) -> io::Result<()> {
     let file = OpenOptions::new().write(true).open(part_path(dir, name))?;
+    let have = file.metadata()?.len();
+    if have < len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name}.part has {have} bytes, but its committed chunks end at {len}"),
+        ));
+    }
     file.set_len(len)?;
     file.sync_all()
 }
@@ -150,6 +148,7 @@ pub fn publish(dir: &Path, name: &str) -> io::Result<()> {
 pub struct Writer {
     dir: PathBuf,
     prefix: String,
+    run: String,
     segment_bytes: u64,
     level: i32,
     seq: Arc<AtomicU64>,
@@ -157,11 +156,12 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// `seq` is shared by all workers and holds the last number handed out.
+    /// `seq` is shared by the run's workers and holds the last number handed out.
     #[must_use]
     pub const fn new(
         dir: PathBuf,
         prefix: String,
+        run: String,
         segment_bytes: u64,
         level: i32,
         seq: Arc<AtomicU64>,
@@ -169,6 +169,7 @@ impl Writer {
         Self {
             dir,
             prefix,
+            run,
             segment_bytes,
             level,
             seq,
@@ -181,7 +182,7 @@ impl Writer {
     pub fn append(&mut self, csv: &[u8]) -> io::Result<(String, u64, u64)> {
         if self.open.is_none() {
             let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let name = segment_name(&self.prefix, seq);
+            let name = segment_name(&self.prefix, &self.run, seq);
             let file = OpenOptions::new()
                 .create_new(true)
                 .append(true)
@@ -243,27 +244,33 @@ mod tests {
     #[test]
     fn segments_append_frames_that_decompress_as_one_stream() {
         let dir = tempfile::tempdir().unwrap();
-        let seq = Arc::new(AtomicU64::new(
-            max_seq(dir.path(), "record-dropped").unwrap(),
-        ));
+        let seq = Arc::new(AtomicU64::new(0));
         let mut writer = Writer::new(
             dir.path().to_owned(),
             "record-dropped".to_owned(),
+            "run1".to_owned(),
             10,
             3,
             seq,
         );
         let (name, start, first_end) = writer.append(b"one\n").unwrap();
-        assert_eq!((name.as_str(), start), ("record-dropped-000001.csv.zst", 0));
+        assert_eq!(
+            (name.as_str(), start),
+            ("record-dropped-run1-000001.csv.zst", 0)
+        );
         let (_, second_start, end) = writer.append(b"two\n").unwrap();
         assert_eq!(second_start, first_end);
         assert_eq!(
             writer.take_full().as_deref(),
-            Some("record-dropped-000001.csv.zst")
+            Some("record-dropped-run1-000001.csv.zst")
         );
         assert_eq!(
             part_files(dir.path(), "record-dropped").unwrap(),
             vec![name.clone()]
+        );
+        assert!(
+            truncate_part(dir.path(), &name, end + 1).is_err(),
+            "never pads a short file"
         );
         let (len, sha) = checksum_part(dir.path(), &name).unwrap();
         assert_eq!((len, sha.len()), (end, 64));
@@ -272,8 +279,12 @@ mod tests {
         assert_eq!(data, b"one\ntwo\n");
         assert_eq!(pending_bytes(dir.path(), "record-dropped").unwrap(), end);
         let (next, _, _) = writer.append(b"x\n").unwrap();
-        assert_eq!(next, "record-dropped-000002.csv.zst");
-        assert_eq!(max_seq(dir.path(), "record-dropped").unwrap(), 2);
+        assert_eq!(next, "record-dropped-run1-000002.csv.zst");
         assert_eq!(pending_bytes(dir.path(), "other").unwrap(), 0);
+        assert!(is_segment(
+            "record-dropped",
+            "record-dropped-run1-000002.csv.zst.part"
+        ));
+        assert!(!is_segment("record-dropped", "record-dropped-manifest.tsv"));
     }
 }

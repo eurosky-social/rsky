@@ -9,7 +9,7 @@
 //! After the swap it compares `<table>` with `<table>_old`; before it,
 //! `<table>_new` with `<table>`, leaving out keys still in the change log.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use color_eyre::Result;
@@ -272,7 +272,8 @@ async fn check_range(
     }
 
     let select = if m.mode == Mode::DropDuplicates {
-        "o.uri::text, o.json, o.\"takedownRef\" IS NOT NULL, o.tags IS NOT NULL".to_owned()
+        "o.uri::text, o.cid::text, o.json, o.\"takedownRef\" IS NOT NULL, o.tags IS NOT NULL"
+            .to_owned()
     } else {
         format!("o.{key}::text")
     };
@@ -299,9 +300,15 @@ async fn check_range(
                 ));
             }
         } else {
-            let batch: Vec<(String, String, bool, bool)> = rows
+            let batch: Vec<Missing> = rows
                 .iter()
-                .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+                .map(|row| Missing {
+                    uri: row.get(0),
+                    cid: row.get(1),
+                    json: row.get(2),
+                    takedown: row.get(3),
+                    tags: row.get(4),
+                })
                 .collect();
             check_dropped(&tx, t, &batch, &mut report).await?;
         }
@@ -313,16 +320,33 @@ async fn check_range(
     Ok(report)
 }
 
-/// Rows the rewritten table lacks must be ones the rules drop.
+/// A row of the original that the rewritten table lacks.
+struct Missing {
+    uri: String,
+    cid: String,
+    json: String,
+    takedown: bool,
+    tags: bool,
+}
+
+/// Rows the rewritten table lacks must be ones the rules drop: the
+/// standard shape, and the own table holding the same URI and CID.
 async fn check_dropped(
     tx: &Transaction<'_>,
     t: &Target,
-    batch: &[(String, String, bool, bool)],
+    batch: &[Missing],
     r: &mut VerifyReport,
 ) -> Result<()> {
-    let mut by_kind: BTreeMap<Kind, Vec<String>> = BTreeMap::new();
+    let mut by_kind: BTreeMap<Kind, Vec<(&str, &str)>> = BTreeMap::new();
     let mut vias: BTreeMap<String, Via> = BTreeMap::new();
-    for (uri, json, takedown, tags) in batch {
+    for Missing {
+        uri,
+        cid,
+        json,
+        takedown,
+        tags,
+    } in batch
+    {
         match rules::shape(uri, json, *takedown, *tags) {
             Err(reason) => r.problem(format!(
                 "{uri}: missing, but kept by the rules ({})",
@@ -332,31 +356,35 @@ async fn check_dropped(
                 if let Some(via) = candidate.via {
                     vias.insert(uri.clone(), via);
                 }
-                by_kind.entry(candidate.kind).or_default().push(uri.clone());
+                by_kind.entry(candidate.kind).or_default().push((uri, cid));
             }
         }
     }
-    for (kind, uris) in &by_kind {
-        let held: HashSet<String> = tx
+    for (kind, rows) in &by_kind {
+        let uris: Vec<&str> = rows.iter().map(|(u, _)| *u).collect();
+        let held: HashMap<String, String> = tx
             .query(
                 &format!(
-                    "SELECT uri::text FROM {} WHERE uri = ANY($1::text[])",
+                    "SELECT uri::text, cid::text FROM {} WHERE uri = ANY($1::text[])",
                     t.q(kind.own_table())
                 ),
-                &[uris],
+                &[&uris],
             )
             .await?
             .iter()
-            .map(|row| row.get(0))
+            .map(|row| (row.get(0), row.get(1)))
             .collect();
-        for uri in uris {
-            if held.contains(uri) {
-                r.dropped += 1;
-            } else {
-                r.problem(format!(
+        for (uri, cid) in rows {
+            match held.get(*uri) {
+                Some(own) if own == cid => r.dropped += 1,
+                Some(_) => r.problem(format!(
+                    "{uri}: missing, but {} holds another version (CID)",
+                    kind.own_table()
+                )),
+                None => r.problem(format!(
                     "{uri}: missing, and {} has no row for it",
                     kind.own_table()
-                ));
+                )),
             }
         }
     }

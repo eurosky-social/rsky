@@ -13,25 +13,26 @@
 //!    the key of every row inserted, updated or deleted from then on into
 //!    `<table>_rw_log`. Then it splits the source into page ranges (chunks)
 //!    and key ranges (slices).
-//! 2. **untyped** (`record` only) finds the like, repost, follow and block
-//!    rows whose own table has no row with the same URI, one key range at a
-//!    time. They stay.
-//! 3. **copy** copies each chunk in one short transaction: the rows the
-//!    rules keep go into the new table, a dropped row's `via` goes into
-//!    `<table>_rw_via` and the dropped row itself into the archive. A row
-//!    whose key is in the change log is skipped: the catch-up copies it.
-//! 4. **build-indexes** builds the source's indexes on the new table (a
+//! 2. **copy** copies each chunk in one short transaction, from one
+//!    snapshot: the rows the rules keep go into the new table, a dropped
+//!    row's `via` goes into `<table>_rw_via` and the dropped row itself into
+//!    the archive. For `record` a row of the four types is dropped only if
+//!    its own table has the same URI with the same CID, looked up in that
+//!    snapshot. A row whose key is in the change log is skipped: the
+//!    catch-up copies it. A rewrite of the source (VACUUM FULL, CLUSTER,
+//!    `pg_repack`) stops the copy.
+//! 3. **build-indexes** builds the source's indexes on the new table (a
 //!    duplicate key would fail the unique index here), and the `via` index.
-//! 5. **freeze** vacuums the new table with FREEZE and ANALYZE.
-//! 6. **catch-up** applies the change log: for each logged key it replaces
+//! 4. **freeze** vacuums the new table with FREEZE and ANALYZE.
+//! 5. **catch-up** applies the change log: for each logged key it replaces
 //!    the new table's row with the source's current row, as it is (rows
 //!    that change during the run are kept, never dropped).
-//! 7. **swap** takes the locks for a few seconds, applies the rest of the
+//! 6. **swap** takes the locks for a few seconds, applies the rest of the
 //!    log and renames: the source becomes `<table>_old`, the new table takes
 //!    its name. From then on triggers keep `<table>_old` in sync (and, for
 //!    `record`, delete there what is deleted from the four own tables), so
 //!    **swap-back** loses nothing.
-//! 8. **drop-old** drops `<table>_old`, only with an explicit go-ahead.
+//! 7. **drop-old** drops `<table>_old`, only with an explicit go-ahead.
 //!
 //! Why a row can't be copied twice: a chunk is read in one statement that
 //! skips every key the change log holds in that statement's snapshot, and
@@ -48,7 +49,6 @@ mod finish;
 mod prepare;
 pub mod rules;
 mod status;
-mod untyped;
 mod verify;
 
 #[cfg(test)]
@@ -67,7 +67,6 @@ pub use finish::{
 };
 pub use prepare::{PrepareOpts, prepare};
 pub use status::status;
-pub use untyped::find_untyped;
 pub use verify::{VerifyOpts, VerifyReport, verify};
 
 /// The columns `record` must have, in order, for the drop rules to apply.
@@ -242,16 +241,6 @@ pub(crate) async fn state_set(
     Ok(())
 }
 
-pub(crate) async fn state_clear(
-    c: &(impl GenericClient + Sync),
-    t: &Target,
-    key: &str,
-) -> Result<()> {
-    let sql = format!("DELETE FROM {} WHERE key = $1", t.aux("state"));
-    c.execute(&sql, &[&key]).await?;
-    Ok(())
-}
-
 /// Fails unless `key` is set, naming the stage that sets it.
 pub(crate) async fn need(
     c: &(impl GenericClient + Sync),
@@ -314,9 +303,11 @@ pub(crate) async fn meta(c: &(impl GenericClient + Sync), t: &Target) -> Result<
 /// run at once. The lock goes when the connection is dropped.
 pub(crate) async fn lock_job(url: &str, t: &Target) -> Result<Client> {
     let c = connect(url).await?;
+    // The two-key form: its own lock space, apart from the one-key locks
+    // wintermute takes per DID (`hashtext(did)`).
     let key = format!("rewrite_table:{}.{}", t.schema, t.table);
     let got: bool = c
-        .query_one("SELECT pg_try_advisory_lock(hashtext($1))", &[&key])
+        .query_one("SELECT pg_try_advisory_lock(137137, hashtext($1))", &[&key])
         .await?
         .get(0);
     if !got {

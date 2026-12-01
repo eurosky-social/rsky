@@ -1,20 +1,20 @@
 //! `dry-run`: reads a sample of `record` and counts what the rules would
 //! drop and keep, by type and reason, without writing anything and without
-//! `prepare`. Own-table rows are looked up directly. Also measures the
-//! archive: the dropped rows as CSV, and compressed.
+//! `prepare`. It reads and sorts each sampled chunk with the copy's own
+//! code, own-table lookups included, so it also measures how long those
+//! take. And it measures the archive: the dropped rows as CSV, and
+//! compressed.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
-use futures::{TryStreamExt, pin_mut};
 use tokio_postgres::Client;
-use tokio_postgres::binary_copy::BinaryCopyOutStream;
 use tracing::info;
 
-use super::copy::{RECORD_SELECT, RECORD_TYPES, RecordRow};
-use super::rules::{self, Keep, Kind};
+use super::copy::{chunk_transaction, read_chunk, sort_rows};
 use super::{RECORD_COLUMNS, Target, connect};
 
 #[derive(Debug, Clone)]
@@ -35,7 +35,7 @@ pub struct KindCounts {
     pub kept: BTreeMap<&'static str, u64>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct DryRunReport {
     pub pages_total: u64,
     pub pages_read: u64,
@@ -50,6 +50,11 @@ pub struct DryRunReport {
     /// The dropped rows as archive CSV, and compressed.
     pub csv_bytes: u64,
     pub zstd_bytes: u64,
+    /// Own-table URIs looked up, and the time the lookups and the reads
+    /// took, summed over the workers.
+    pub lookups: u64,
+    pub lookup_seconds: f64,
+    pub read_seconds: f64,
 }
 
 impl DryRunReport {
@@ -62,6 +67,9 @@ impl DryRunReport {
         self.bytes_dropped += o.bytes_dropped;
         self.csv_bytes += o.csv_bytes;
         self.zstd_bytes += o.zstd_bytes;
+        self.lookups += o.lookups;
+        self.lookup_seconds += o.lookup_seconds;
+        self.read_seconds += o.read_seconds;
         for (k, v) in o.kinds {
             let e = self.kinds.entry(k).or_default();
             e.rows += v.rows;
@@ -129,7 +137,7 @@ pub async fn dry_run(url: &str, t: &Target, o: &DryRunOpts) -> Result<DryRunRepo
     for _ in 0..o.workers.max(1) {
         let (url, t, queue, level) = (url.to_owned(), t.clone(), Arc::clone(&queue), o.level);
         tasks.push(tokio::spawn(async move {
-            let c = connect(&url).await?;
+            let mut c = connect(&url).await?;
             c.batch_execute("SET default_transaction_read_only = on")
                 .await?;
             let mut report = DryRunReport::default();
@@ -139,7 +147,7 @@ pub async fn dry_run(url: &str, t: &Target, o: &DryRunOpts) -> Result<DryRunRepo
                     .map_err(|_| eyre!("queue poisoned"))?
                     .pop_front();
                 let Some((first, end)) = next else { break };
-                report.merge(sample_chunk(&c, &t, first, end, level).await?);
+                report.merge(sample_chunk(&mut c, &t, first, end, level).await?);
                 let left = queue.lock().map_or(0, |q| q.len());
                 if left % 100 == 0 {
                     info!("dry-run: {left} chunks left");
@@ -158,19 +166,10 @@ pub async fn dry_run(url: &str, t: &Target, o: &DryRunOpts) -> Result<DryRunRepo
     Ok(report)
 }
 
-fn value_bytes(r: &RecordRow) -> u64 {
-    (r.uri.len()
-        + r.cid.len()
-        + r.did.len()
-        + r.json.len()
-        + r.indexed_at.len()
-        + r.takedown.as_ref().map_or(0, String::len)
-        + r.tags.as_ref().map_or(0, |t| t.0.len())
-        + r.rev.as_ref().map_or(0, String::len)) as u64
-}
-
+/// One sampled chunk, sorted exactly as the copy sorts it, in one
+/// read-only snapshot.
 async fn sample_chunk(
-    c: &Client,
+    c: &mut Client,
     t: &Target,
     first: i64,
     end: i64,
@@ -181,64 +180,36 @@ async fn sample_chunk(
         chunks: 1,
         ..DryRunReport::default()
     };
-    let stream = c
-        .copy_out(&format!(
-            "COPY (SELECT {RECORD_SELECT} FROM {} r WHERE r.ctid >= '({first},0)'::tid AND r.ctid < '({end},0)'::tid) \
-             TO STDOUT (FORMAT binary)",
-            t.source()
-        ))
-        .await?;
-    let rows = BinaryCopyOutStream::new(stream, &RECORD_TYPES);
-    pin_mut!(rows);
-    let mut candidates: BTreeMap<Kind, Vec<(RecordRow, bool)>> = BTreeMap::new();
-    while let Some(row) = rows.try_next().await? {
-        let r = RecordRow::read(&row)?;
+    let tx = chunk_transaction(c, true).await?;
+    let started = Instant::now();
+    let rows = read_chunk(&tx, t, first, end, false).await?;
+    rep.read_seconds = started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let sorted = sort_rows(&tx, t, rows).await?;
+    rep.lookup_seconds = started.elapsed().as_secs_f64();
+    rep.lookups = sorted.lookups;
+    tx.commit().await?;
+    for (r, kind, reason) in &sorted.kept {
         rep.rows += 1;
-        let Some(kind) = rules::kind_of(&r.uri) else {
-            rep.other_rows += 1;
-            rep.bytes_kept += value_bytes(&r);
-            continue;
-        };
-        let counts = rep.kinds.entry(kind.name()).or_default();
-        counts.rows += 1;
-        match rules::shape(&r.uri, &r.json, r.takedown.is_some(), r.tags.is_some()) {
-            Err(reason) => {
+        rep.bytes_kept += r.value_bytes();
+        match kind {
+            None => rep.other_rows += 1,
+            Some(kind) => {
+                let counts = rep.kinds.entry(kind.name()).or_default();
+                counts.rows += 1;
                 *counts.kept.entry(reason.name()).or_default() += 1;
-                rep.bytes_kept += value_bytes(&r);
             }
-            Ok(cand) => candidates
-                .entry(kind)
-                .or_default()
-                .push((r, cand.via.is_some())),
         }
     }
     let mut csv = Vec::new();
-    for (kind, rows) in candidates {
-        let uris: Vec<&str> = rows.iter().map(|(r, _)| r.uri.as_str()).collect();
-        let held: HashSet<String> = c
-            .query(
-                &format!(
-                    "SELECT uri::text FROM {} WHERE uri = ANY($1::text[])",
-                    t.q(kind.own_table())
-                ),
-                &[&uris],
-            )
-            .await?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
+    for (r, kind, via) in &sorted.dropped {
+        rep.rows += 1;
+        rep.bytes_dropped += r.value_bytes();
         let counts = rep.kinds.entry(kind.name()).or_default();
-        for (r, has_via) in rows {
-            if held.contains(&r.uri) {
-                counts.dropped += 1;
-                counts.dropped_with_via += u64::from(has_via);
-                rep.bytes_dropped += value_bytes(&r);
-                r.csv(&mut csv);
-            } else {
-                *counts.kept.entry(Keep::NoOwnRow.name()).or_default() += 1;
-                rep.bytes_kept += value_bytes(&r);
-            }
-        }
+        counts.rows += 1;
+        counts.dropped += 1;
+        counts.dropped_with_via += u64::from(via.is_some());
+        r.csv(&mut csv);
     }
     rep.csv_bytes = csv.len() as u64;
     if !csv.is_empty() {

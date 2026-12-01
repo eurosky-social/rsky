@@ -237,16 +237,40 @@ async fn record_rewrite_drops_only_exact_duplicates_and_swaps_back_losslessly() 
         (Like, json(Like, ""), Some("takedown:1"), None),
         (Repost, json(Repost, ""), None, Some(r#"["spam"]"#)),
     ];
+    let mut odd_uris = Vec::new();
     for (kind, body, takedown, tags) in &odd {
         let u = bump(&mut n, Some(*kind));
         put_record(c, &u, body, *takedown, *tags).await;
         put_own(c, *kind, &u).await;
+        kept.insert(u.clone());
+        odd_uris.push(u);
+    }
+    // A kept row from before the indexer stored revisions.
+    let no_rev = odd_uris[1].clone();
+    c.execute("UPDATE record SET rev = NULL WHERE uri = $1", &[&no_rev])
+        .await
+        .unwrap();
+    // A like the own table lacks: our only copy, so it stays.
+    let no_own = bump(&mut n, Some(Like));
+    put_record(c, &no_own, &json(Like, ""), None, None).await;
+    kept.insert(no_own.clone());
+    // Updated in record, but the own table still has the first version
+    // (its inserts are ON CONFLICT DO NOTHING): the newer copy stays.
+    for kind in [Like, Follow] {
+        let u = bump(&mut n, Some(kind));
+        put_record(c, &u, &json(kind, ""), None, None).await;
+        put_own(c, kind, &u).await;
+        c.execute(
+            &format!(
+                "UPDATE {} SET cid = 'bafyfirstversion' WHERE uri = $1",
+                ident(kind.own_table())
+            ),
+            &[&u],
+        )
+        .await
+        .unwrap();
         kept.insert(u);
     }
-    // A like the own table lacks: our only copy, so it stays.
-    let untyped = bump(&mut n, Some(Like));
-    put_record(c, &untyped, &json(Like, ""), None, None).await;
-    kept.insert(untyped.clone());
 
     let original = rows(c, "record").await;
     let dir = tempfile::tempdir().unwrap();
@@ -259,7 +283,6 @@ async fn record_rewrite_drops_only_exact_duplicates_and_swaps_back_losslessly() 
             .unwrap()
             .get(0);
     assert!(pages > 10, "the test data spans {pages} pages");
-    assert_eq!(find_untyped(&db.url, &db.t, 3, false).await.unwrap(), 1);
     let stop = Arc::new(AtomicBool::new(false));
     let report = copy(&db.url, &db.t, &copy_opts(dir.path(), 3, None), stop)
         .await
@@ -267,6 +290,18 @@ async fn record_rewrite_drops_only_exact_duplicates_and_swaps_back_losslessly() 
     assert!(report.finished);
     assert_eq!(report.dropped, dropped.len() as u64);
     assert_eq!(report.via, 3);
+    let reasons: BTreeMap<String, i64> = c
+        .query(
+            "SELECT k, sum(v::bigint)::bigint FROM record_rw_chunk, jsonb_each_text(kept_reasons) e(k, v) GROUP BY k",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(reasons.get("cid_differs"), Some(&2));
+    assert_eq!(reasons.get("no_own_row"), Some(&1));
     build_indexes(&db.url, &db.t, None).await.unwrap();
     freeze(&db.url, &db.t, &FreezeOpts::default())
         .await
@@ -365,6 +400,23 @@ async fn record_rewrite_drops_only_exact_duplicates_and_swaps_back_losslessly() 
     c.execute("DELETE FROM \"like\" WHERE uri = $1", &[&unliked])
         .await
         .unwrap();
+    // An unlike of a kept row without a revision: the indexer's
+    // `rev <= $2` doesn't match, so the row stays in record; only the own
+    // row goes. The old table keeps it too.
+    c.execute(
+        "DELETE FROM record WHERE uri = $1 AND rev <= '3kzzzzzzzzzzz'",
+        &[&no_rev],
+    )
+    .await
+    .unwrap();
+    c.execute("DELETE FROM \"like\" WHERE uri = $1", &[&no_rev])
+        .await
+        .unwrap();
+    assert!(uris(c, "record").await.contains(&no_rev));
+    assert!(
+        uris(c, "record_old").await.contains(&no_rev),
+        "the old table keeps what record keeps"
+    );
     let truncate = c.batch_execute("TRUNCATE record").await;
     assert!(truncate.is_err(), "TRUNCATE is blocked during the window");
     assert!(
@@ -415,7 +467,6 @@ async fn writes_during_the_run_are_not_lost() {
     prepare(&db.url, &db.t, &prep(Mode::DropDuplicates, 1))
         .await
         .unwrap();
-    find_untyped(&db.url, &db.t, 2, false).await.unwrap();
     let stop = Arc::new(AtomicBool::new(false));
 
     // Step by step, changing pages already copied and pages still to come.
@@ -648,14 +699,15 @@ async fn prepare_refuses_what_the_swap_wouldnt_carry_over() {
         .await
         .unwrap_err();
     assert!(again.to_string().contains("already prepared"), "{again}");
-    // The copy needs the untyped pass first, and the catch-up needs the copy.
+    // The copy needs an archive, and the catch-up and swap need the copy.
     let stop = Arc::new(AtomicBool::new(false));
     let dir = tempfile::tempdir().unwrap();
-    assert!(
-        copy(&db.url, &db.t, &copy_opts(dir.path(), 1, None), stop)
-            .await
-            .is_err()
-    );
+    let no_archive = CopyOpts {
+        archive: None,
+        ..copy_opts(dir.path(), 1, None)
+    };
+    let e = copy(&db.url, &db.t, &no_archive, stop).await.unwrap_err();
+    assert!(e.to_string().contains("archive"), "{e}");
     assert!(catch_up(&db.url, &db.t).await.is_err());
     assert!(swap(&db.url, &db.t, 1).await.is_err());
     abort(&db.url, &db.t, 3).await.unwrap();
@@ -676,7 +728,6 @@ async fn an_interrupted_copy_leaves_the_archive_consistent() {
     prepare(&db.url, &db.t, &prep(Mode::DropDuplicates, 1))
         .await
         .unwrap();
-    find_untyped(&db.url, &db.t, 1, false).await.unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     copy(
         &db.url,
@@ -697,7 +748,7 @@ async fn an_interrupted_copy_leaves_the_archive_consistent() {
         .await
         .unwrap();
     let id: i32 = row.get(0);
-    let name = archive::segment_name("record-dropped", 500);
+    let name = archive::segment_name("record-dropped", "crashrun", 500);
     let good = zstd::bulk::compress(b"\"committed\"\n", 3).unwrap();
     let mut data = good.clone();
     data.extend(zstd::bulk::compress(b"\"never committed\"\n", 3).unwrap());
@@ -710,7 +761,7 @@ async fn an_interrupted_copy_leaves_the_archive_consistent() {
     )
     .await
     .unwrap();
-    let orphan = archive::segment_name("record-dropped", 501);
+    let orphan = archive::segment_name("record-dropped", "crashrun", 501);
     std::fs::write(dir.path().join(format!("{orphan}.part")), b"junk").unwrap();
     copy(
         &db.url,
@@ -758,6 +809,186 @@ async fn an_interrupted_copy_leaves_the_archive_consistent() {
         archived, original,
         "every dropped row is archived exactly once"
     );
+    // Each run writes its own names, so the uploader never overwrites one.
+    let runs: BTreeSet<String> = uris_of_archive(&db.c).await;
+    assert!(runs.len() >= 2, "{runs:?}");
+}
+
+/// The run part of each registered segment name.
+async fn uris_of_archive(c: &Client) -> BTreeSet<String> {
+    c.query("SELECT file FROM record_rw_archive", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<_, String>(0).split('-').nth(2).unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_missing_archive_segment_stops_the_copy() {
+    use rules::Kind::Like;
+    let db = fresh("gap").await;
+    for n in 0..200 {
+        let l = uri(n, Some(Like));
+        put_record(&db.c, &l, &json(Like, ""), None, None).await;
+        put_own(&db.c, Like, &l).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    prepare(&db.url, &db.t, &prep(Mode::DropDuplicates, 1))
+        .await
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    copy(
+        &db.url,
+        &db.t,
+        &copy_opts(dir.path(), 1, Some(2)),
+        Arc::clone(&stop),
+    )
+    .await
+    .unwrap();
+    // A committed chunk whose open segment is gone, as after a run with
+    // another --archive-dir.
+    db.c.execute(
+        "UPDATE record_rw_chunk SET done_at = now(), dropped = 5, archive_file = 'record-dropped-elsewhere-000001.csv.zst', \
+         archive_end = 100 WHERE id = (SELECT min(id) FROM record_rw_chunk WHERE done_at IS NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let e = copy(
+        &db.url,
+        &db.t,
+        &copy_opts(dir.path(), 1, None),
+        Arc::clone(&stop),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("archive-dir"), "{e}");
+    // A committed chunk whose rows the segments don't account for.
+    db.c.execute(
+        "UPDATE record_rw_chunk SET archive_file = NULL WHERE archive_file = 'record-dropped-elsewhere-000001.csv.zst'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let e = copy(&db.url, &db.t, &copy_opts(dir.path(), 1, None), stop)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("archive is incomplete"), "{e}");
+}
+
+#[tokio::test]
+async fn a_rewrite_of_the_table_stops_the_copy() {
+    use rules::Kind::Like;
+    let db = fresh("rewritten").await;
+    for n in 0..300 {
+        let l = uri(n, Some(Like));
+        put_record(&db.c, &l, &json(Like, ""), None, None).await;
+        put_own(&db.c, Like, &l).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    prepare(&db.url, &db.t, &prep(Mode::DropDuplicates, 1))
+        .await
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    copy(
+        &db.url,
+        &db.t,
+        &copy_opts(dir.path(), 1, Some(2)),
+        Arc::clone(&stop),
+    )
+    .await
+    .unwrap();
+    // Rows move between pages: the page ranges left are meaningless now.
+    db.c.batch_execute("DELETE FROM record WHERE uri LIKE '%000007%'")
+        .await
+        .unwrap();
+    db.c.batch_execute("VACUUM FULL record").await.unwrap();
+    let e = copy(&db.url, &db.t, &copy_opts(dir.path(), 1, None), stop)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("rewritten"), "{e}");
+}
+
+#[tokio::test]
+async fn swap_back_works_while_the_own_tables_are_being_read() {
+    use rules::Kind::Like;
+    let db = fresh("busy").await;
+    for n in 0..100 {
+        let l = uri(n, Some(Like));
+        put_record(&db.c, &l, &json(Like, ""), None, None).await;
+        put_own(&db.c, Like, &l).await;
+        put_record(&db.c, &uri(n, None), &post_json(n), None, None).await;
+    }
+    let original = rows(&db.c, "record").await;
+    let dir = tempfile::tempdir().unwrap();
+    prepare(&db.url, &db.t, &prep(Mode::DropDuplicates, 4))
+        .await
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    copy(&db.url, &db.t, &copy_opts(dir.path(), 2, None), stop)
+        .await
+        .unwrap();
+    build_indexes(&db.url, &db.t, None).await.unwrap();
+    freeze(&db.url, &db.t, &FreezeOpts::default())
+        .await
+        .unwrap();
+    swap(&db.url, &db.t, 3).await.unwrap();
+    // A reader holds `like` (ACCESS SHARE) in an open transaction.
+    let mut reader = connect(&db.url).await.unwrap();
+    let tx = reader.transaction().await.unwrap();
+    tx.query_one("SELECT count(*) FROM \"like\"", &[])
+        .await
+        .unwrap();
+    swap_back(&db.url, &db.t, 2).await.unwrap();
+    assert_eq!(
+        rows(&db.c, "record").await,
+        original,
+        "record is the original again"
+    );
+    let enabled: Vec<String> = db
+        .c
+        .query(
+            "SELECT tgenabled::text FROM pg_trigger WHERE tgrelid = to_regclass('\"like\"') AND tgname LIKE 'record_rw_%'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        enabled,
+        vec!["D"],
+        "disabled under the swap-back's locks, dropped once the table is free"
+    );
+    tx.commit().await.unwrap();
+    abort(&db.url, &db.t, 3).await.unwrap();
+    assert_eq!(our_triggers(&db.c, &db.t, "like").await, 0);
+}
+
+#[tokio::test]
+async fn the_job_lock_has_its_own_key_space() {
+    let db = fresh("lockspace").await;
+    // wintermute takes one-key locks on hashtext(did); the same hash in that
+    // space must not block a stage.
+    let other = connect(&db.url).await.unwrap();
+    other
+        .query_one(
+            "SELECT pg_advisory_lock_shared(hashtext($1))",
+            &[&format!("rewrite_table:{}.record", db.t.schema)],
+        )
+        .await
+        .unwrap();
+    let held = lock_job(&db.url, &db.t).await.unwrap();
+    let e = prepare(&db.url, &db.t, &prep(Mode::DropDuplicates, 1))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("another rewrite_table stage"), "{e}");
+    drop(held);
+    prepare(&db.url, &db.t, &prep(Mode::DropDuplicates, 1))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -775,6 +1006,14 @@ async fn dry_run_counts_without_writing() {
         put_record(&db.c, &l, &json(Like, &via), None, None).await;
         if n % 10 != 0 {
             put_own(&db.c, Like, &l).await;
+        }
+        if n % 10 == 5 {
+            db.c.execute(
+                "UPDATE \"like\" SET cid = 'bafyfirstversion' WHERE uri = $1",
+                &[&l],
+            )
+            .await
+            .unwrap();
         }
         let f = uri(n, Some(Follow));
         put_record(
@@ -798,9 +1037,11 @@ async fn dry_run_counts_without_writing() {
     let like = &r.kinds["like"];
     assert_eq!(
         (like.rows, like.dropped, like.dropped_with_via),
-        (200, 180, 40)
+        (200, 160, 40)
     );
     assert_eq!(like.kept.get("no_own_row"), Some(&20));
+    assert_eq!(like.kept.get("cid_differs"), Some(&20));
+    assert_eq!(r.lookups, 300);
     let follow = &r.kinds["follow"];
     assert_eq!(
         (follow.dropped, follow.kept.get("extra_field")),

@@ -11,9 +11,13 @@
 //!    `createdAt` a string, the subject plain (a `{uri, cid}` pair of strings
 //!    for likes and reposts, a string for follows and blocks) and `via`, if
 //!    present, a `{uri, cid}` pair of strings on a like, repost or follow;
-//! 4. its own table has a row with the same URI.
+//! 4. its own table has a row with the same URI **and the same CID**. The
+//!    indexer updates `record` in place but never the own tables (their
+//!    inserts are `ON CONFLICT DO NOTHING`), so an updated record can be
+//!    newer in `record` than in its own table; then the copy in `record`
+//!    holds something the own table doesn't, and it stays.
 //!
-//! [`shape`] checks 1 to 3, the caller checks 4. Everything else is kept. A
+//! [`shape`] checks 1 to 3, the copy checks 4 in the same snapshot. Everything else is kept. A
 //! `via` is returned with the verdict so that it can be saved into the side
 //! table before the row goes.
 
@@ -108,10 +112,12 @@ pub enum Keep {
     Via,
     /// Its own table has no row with this URI.
     NoOwnRow,
+    /// Its own table has the URI with another CID (another version).
+    CidDiffers,
 }
 
 impl Keep {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::OtherCollection,
         Self::TakedownOrTags,
         Self::NotJson,
@@ -121,6 +127,7 @@ impl Keep {
         Self::Subject,
         Self::Via,
         Self::NoOwnRow,
+        Self::CidDiffers,
     ];
 
     #[must_use]
@@ -135,6 +142,7 @@ impl Keep {
             Self::Subject => "subject",
             Self::Via => "via",
             Self::NoOwnRow => "no_own_row",
+            Self::CidDiffers => "cid_differs",
         }
     }
 }
@@ -169,8 +177,7 @@ pub fn collection_of(uri: &str) -> Option<&str> {
 }
 
 /// The kind of a URI, if it is one of the four types. Rows the rewrite may
-/// drop are exactly those with a kind; the pass that finds rows without an
-/// own-table row must cover at least these.
+/// drop are exactly those with a kind.
 #[must_use]
 pub fn kind_of(uri: &str) -> Option<Kind> {
     collection_of(uri).and_then(Kind::from_collection)
