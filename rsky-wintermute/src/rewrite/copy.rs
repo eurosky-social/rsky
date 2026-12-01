@@ -45,6 +45,12 @@ pub const RECORD_SELECT: &str = "uri, cid, did, json, \"indexedAt\", \"takedownR
 /// URIs per own-table lookup.
 const LOOKUP_BATCH: usize = 10_000;
 
+/// Planner settings of every session that sorts chunks: the change-log
+/// check and the own-table lookups must be index lookups, whatever the
+/// statistics say.
+pub const LOOKUP_PLANNER: &str = "SET enable_seqscan = off; SET enable_bitmapscan = off; \
+     SET enable_hashjoin = off; SET enable_mergejoin = off";
+
 #[derive(Debug, Clone)]
 pub struct ArchiveOpts {
     pub dir: PathBuf,
@@ -519,11 +525,8 @@ async fn report_progress(sh: Arc<Shared>, todo_pages: i64) {
 
 async fn worker(sh: &Shared) -> Result<()> {
     let mut c = connect(&sh.url).await?;
-    // The change-log check must be an index lookup per row, whatever the
-    // log's statistics say.
     c.batch_execute(&format!(
-        "SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_hashjoin = off; \
-         SET enable_mergejoin = off; SET temp_tablespaces = {}",
+        "{LOOKUP_PLANNER}; SET temp_tablespaces = {}",
         ident(&sh.m.tablespace)
     ))
     .await?;

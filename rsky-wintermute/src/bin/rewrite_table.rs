@@ -385,4 +385,23 @@ fn print_dry_run(r: &rewrite::DryRunReport) {
         est(r.csv_bytes) / 1e12,
         est(r.zstd_bytes) / 1e12
     );
+    #[allow(clippy::cast_precision_loss)]
+    let per_second = |n: u64, s: f64| if s > 0.0 { n as f64 / s } else { 0.0 };
+    println!(
+        "own-table lookups: {} in {:.1} s summed over the workers ({:.0} per second per worker); \
+         reading the chunks {:.1} s",
+        r.lookups,
+        r.lookup_seconds,
+        per_second(r.lookups, r.lookup_seconds),
+        r.read_seconds
+    );
+    println!(
+        "{} workers, {:.1} s wall clock ({:.0} lookups per second together); \
+         whole table at this pace: {:.2}B lookups, {:.1} days",
+        r.workers,
+        r.wall_seconds,
+        per_second(r.lookups, r.wall_seconds),
+        est(r.lookups) / 1e9,
+        r.wall_seconds * scale / 86_400.0
+    );
 }

@@ -14,7 +14,7 @@ use color_eyre::eyre::{bail, eyre};
 use tokio_postgres::Client;
 use tracing::info;
 
-use super::copy::{chunk_transaction, read_chunk, sort_rows};
+use super::copy::{LOOKUP_PLANNER, chunk_transaction, read_chunk, sort_rows};
 use super::{RECORD_COLUMNS, Target, connect};
 
 #[derive(Debug, Clone)]
@@ -55,6 +55,9 @@ pub struct DryRunReport {
     pub lookups: u64,
     pub lookup_seconds: f64,
     pub read_seconds: f64,
+    /// Wall-clock time of the whole sample, and the workers that shared it.
+    pub wall_seconds: f64,
+    pub workers: usize,
 }
 
 impl DryRunReport {
@@ -132,14 +135,17 @@ pub async fn dry_run(url: &str, t: &Target, o: &DryRunOpts) -> Result<DryRunRepo
         picked.len(),
         o.workers
     );
+    let started = Instant::now();
     let queue = Arc::new(Mutex::new(picked));
     let mut tasks = Vec::new();
     for _ in 0..o.workers.max(1) {
         let (url, t, queue, level) = (url.to_owned(), t.clone(), Arc::clone(&queue), o.level);
         tasks.push(tokio::spawn(async move {
             let mut c = connect(&url).await?;
-            c.batch_execute("SET default_transaction_read_only = on")
-                .await?;
+            c.batch_execute(&format!(
+                "SET default_transaction_read_only = on; {LOOKUP_PLANNER}"
+            ))
+            .await?;
             let mut report = DryRunReport::default();
             loop {
                 let next = queue
@@ -158,11 +164,13 @@ pub async fn dry_run(url: &str, t: &Target, o: &DryRunOpts) -> Result<DryRunRepo
     }
     let mut report = DryRunReport {
         pages_total: u64::try_from(pages)?,
+        workers: o.workers.max(1),
         ..DryRunReport::default()
     };
     for task in tasks {
         report.merge(task.await??);
     }
+    report.wall_seconds = started.elapsed().as_secs_f64();
     Ok(report)
 }
 
