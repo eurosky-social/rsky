@@ -45,6 +45,10 @@ path = "src/bin/recheck_deactivated.rs"
 name = "fill_repo_gaps"
 path = "src/bin/fill_repo_gaps.rs"
 
+[[bin]]
+name = "rewrite_table"
+path = "src/bin/rewrite_table.rs"
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
@@ -74,6 +78,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "url"] }
 tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots", "url"] }
 url = "2"
+zstd = "0.13"
 prometheus = { version = "0.13", features = ["process"] }
 rand = "0.8"
 hyper = { version = "1", features = ["server", "http1"] }
