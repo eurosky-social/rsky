@@ -321,6 +321,39 @@ DATABASE_URL=... RELAY_HOSTS=relay.example PLC_URL=https://plc.example \
 
 Logs each `cleared` (or `would clear`) DID and a summary of the counts.
 
+### rewrite_table
+
+Rewrites a big table into another tablespace while wintermute keeps writing
+to it. For `record` it drops the exact duplicates of likes, reposts, follows
+and blocks that their own tables already hold: rows with the standard JSON
+shape, no takedown or tags, and an own-table row with the same URI. Every
+other row stays. A dropped row's `via` is saved into `record_rw_via` (to be
+moved into the own tables later), and the row itself goes into a zstd CSV
+archive that loads back with `COPY ... (FORMAT csv)`. Other tables keyed by
+one text column can be moved as they are (`--mode keep-all`, optionally
+with a new `--fillfactor`).
+
+Triggers log every change to the table from `prepare` on; the copy skips
+logged keys and the catch-up applies them, so no write is lost. After the
+swap, triggers keep the original table (`<table>_old`) in sync, so
+`swap-back` takes seconds and loses nothing; `drop-old` needs `--confirm`
+and refuses during the safety window. The module docs
+(`src/rewrite/mod.rs`) explain each stage.
+
+```bash
+# As the postgres role, with search_path=bsky in the URL. Read-only first:
+rewrite_table dry-run --every 100
+rewrite_table prepare --tablespace appview_32k
+rewrite_table untyped
+rewrite_table copy --archive-dir /path/to/archive --workers 4 --stop-file /var/tmp/rewrite.stop
+rewrite_table build-indexes
+rewrite_table freeze
+rewrite_table catch-up
+rewrite_table verify --sample-ranges 20
+rewrite_table swap
+rewrite_table status
+```
+
 ## Queues
 
 Wintermute uses segmented append-only logs (`src/queue_log.rs`) for durable queues:
