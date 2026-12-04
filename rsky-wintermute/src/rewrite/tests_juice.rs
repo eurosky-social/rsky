@@ -1211,7 +1211,6 @@ async fn the_drop_rules_agree_with_an_independent_check_in_sql() {
     let c = &db.c;
     c.batch_execute(SQL_STRONG_REF).await.unwrap();
     let mut n = 0;
-    let mut nul = Vec::new();
     for kind in Kind::ALL {
         for body in variants(kind) {
             // Each variant three times: its own row with the same CID, with
@@ -1255,7 +1254,7 @@ async fn the_drop_rules_agree_with_an_independent_check_in_sql() {
         let other = Kind::ALL.into_iter().find(|k| *k != kind).unwrap();
         put_own(c, other, &u).await;
         // A NUL in createdAt: wintermute strips these before it writes a
-        // record, and jsonb can't hold one. The only expected difference.
+        // record, and jsonb can't hold one. Both sides keep it.
         n += 1;
         let u = uri(n, Some(kind));
         put_record(
@@ -1267,7 +1266,6 @@ async fn the_drop_rules_agree_with_an_independent_check_in_sql() {
         )
         .await;
         put_own(c, kind, &u).await;
-        nul.push(u);
     }
     // URIs that aren't exactly at://<did>/<collection>/<rkey>.
     for (i, odd) in [
@@ -1323,10 +1321,9 @@ async fn the_drop_rules_agree_with_an_independent_check_in_sql() {
         only_sql.is_empty(),
         "SQL drops, the tool keeps: {only_sql:?}"
     );
-    assert_eq!(
-        only_tool,
-        nul.into_iter().collect::<BTreeSet<_>>(),
-        "the tool drops, SQL keeps"
+    assert!(
+        only_tool.is_empty(),
+        "the tool drops, SQL keeps: {only_tool:?}"
     );
     assert!(
         tool.len() > 40 && kept.len() > 500,
