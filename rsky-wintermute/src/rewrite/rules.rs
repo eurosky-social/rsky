@@ -11,6 +11,8 @@
 //!    `createdAt` a string, the subject plain (a `{uri, cid}` pair of strings
 //!    for likes and reposts, a string for follows and blocks) and `via`, if
 //!    present, a `{uri, cid}` pair of strings on a like, repost or follow;
+//!    and no `\u0000` in any key or string (Postgres `jsonb` can't hold
+//!    one, so a check in SQL can't read the row);
 //! 4. its own table has a row with the same URI **and the same CID**. The
 //!    indexer updates `record` in place but never the own tables (their
 //!    inserts are `ON CONFLICT DO NOTHING`), so an updated record can be
@@ -97,7 +99,8 @@ pub enum Keep {
     OtherCollection,
     /// A takedown or tags on the row.
     TakedownOrTags,
-    /// The JSON doesn't parse, or isn't an object.
+    /// The JSON doesn't parse, isn't an object, or has a `\u0000` in a key
+    /// or string.
     NotJson,
     /// `$type` missing or not equal to the collection.
     WrongType,
@@ -194,6 +197,9 @@ pub fn shape(uri: &str, json: &str, has_takedown: bool, has_tags: bool) -> Resul
     let Value::Object(obj) = value else {
         return Err(Keep::NotJson);
     };
+    if obj.iter().any(|(k, v)| k.contains('\0') || has_nul(v)) {
+        return Err(Keep::NotJson);
+    }
     if obj.get("$type").and_then(Value::as_str) != Some(kind.collection()) {
         return Err(Keep::WrongType);
     }
@@ -220,6 +226,16 @@ pub fn shape(uri: &str, json: &str, has_takedown: bool, has_tags: bool) -> Resul
         Some(_) => return Err(Keep::Via),
     };
     Ok(Candidate { kind, via })
+}
+
+/// A `\u0000` anywhere in a key or string.
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
 }
 
 /// `{uri, cid}` with both strings and no other key.
@@ -381,6 +397,25 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    #[test]
+    fn a_nul_character_stays() {
+        for (from, to) in [
+            ("2024-01-01T", "2024-01-01\\u0000T"),
+            ("bafyx", "bafy\\u0000x"),
+            (r#""createdAt""#, r#""\u0000createdAt""#),
+        ] {
+            let json = like_json("").replace(from, to);
+            assert_ne!(json, like_json(""), "{from}");
+            assert_eq!(
+                shape(LIKE, &json, false, false),
+                Err(Keep::NotJson),
+                "{json}"
+            );
+        }
+        let json = like_json(r#","via":{"uri":"at://x\u0000","cid":"b"}"#);
+        assert_eq!(shape(LIKE, &json, false, false), Err(Keep::NotJson));
     }
 
     #[test]

@@ -53,6 +53,8 @@ mod verify;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_juice;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
