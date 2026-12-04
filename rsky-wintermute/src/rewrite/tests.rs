@@ -13,19 +13,25 @@ use tokio_postgres::Client;
 
 use super::*;
 
-fn base_url() -> String {
+pub(super) fn base_url() -> String {
     std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5432/bsky_test".to_owned())
 }
 
-struct Db {
-    url: String,
-    c: Client,
-    t: Target,
+pub(super) struct Db {
+    pub(super) url: String,
+    pub(super) c: Client,
+    pub(super) t: Target,
+}
+
+/// The test database's URL with `schema` as the only schema on the search path.
+pub(super) fn schema_url(schema: &str) -> String {
+    let sep = if base_url().contains('?') { '&' } else { '?' };
+    format!("{}{sep}options=-csearch_path%3D{schema}", base_url())
 }
 
 /// A schema of its own with empty copies of the tables the rewrite touches.
-async fn fresh(name: &str) -> Db {
+pub(super) async fn fresh(name: &str) -> Db {
     let admin = connect(&base_url()).await.unwrap();
     let schema = format!("rw_{name}");
     let mut sql = format!(
@@ -41,19 +47,24 @@ async fn fresh(name: &str) -> Db {
         );
     }
     admin.batch_execute(&sql).await.unwrap();
-    let sep = if base_url().contains('?') { '&' } else { '?' };
-    let url = format!("{}{sep}options=-csearch_path%3D{schema}", base_url());
+    let url = schema_url(&schema);
     let c = connect(&url).await.unwrap();
     let t = Target::resolve(&c, "record").await.unwrap();
     assert_eq!(t.schema, schema);
     Db { url, c, t }
 }
 
-fn did(uri: &str) -> &str {
+pub(super) fn did(uri: &str) -> &str {
     uri.trim_start_matches("at://").split('/').next().unwrap()
 }
 
-async fn put_record(c: &Client, uri: &str, json: &str, takedown: Option<&str>, tags: Option<&str>) {
+pub(super) async fn put_record(
+    c: &Client,
+    uri: &str,
+    json: &str,
+    takedown: Option<&str>,
+    tags: Option<&str>,
+) {
     c.execute(
         "INSERT INTO record (uri, cid, did, json, \"indexedAt\", \"takedownRef\", tags, rev) \
          VALUES ($1::text, 'bafy' || md5($1::text), $2, $3, '2024-01-01T00:00:00.000Z', $4, $5::text::jsonb, '3kaaa')",
@@ -63,7 +74,7 @@ async fn put_record(c: &Client, uri: &str, json: &str, takedown: Option<&str>, t
     .unwrap();
 }
 
-async fn put_own(c: &Client, kind: rules::Kind, uri: &str) {
+pub(super) async fn put_own(c: &Client, kind: rules::Kind, uri: &str) {
     let sql = match kind {
         rules::Kind::Like | rules::Kind::Repost => format!(
             "INSERT INTO {} (uri, cid, creator, subject, \"subjectCid\", \"createdAt\", \"indexedAt\") \
@@ -79,10 +90,10 @@ async fn put_own(c: &Client, kind: rules::Kind, uri: &str) {
     c.execute(&sql, &[&uri, &did(uri)]).await.unwrap();
 }
 
-const SUBJECT: &str = r#"{"uri":"at://did:plc:x/app.bsky.feed.post/1","cid":"bafyx"}"#;
-const VIA: &str = r#"{"uri":"at://did:plc:y/app.bsky.feed.repost/2","cid":"bafyy"}"#;
+pub(super) const SUBJECT: &str = r#"{"uri":"at://did:plc:x/app.bsky.feed.post/1","cid":"bafyx"}"#;
+pub(super) const VIA: &str = r#"{"uri":"at://did:plc:y/app.bsky.feed.repost/2","cid":"bafyy"}"#;
 
-fn json(kind: rules::Kind, extra: &str) -> String {
+pub(super) fn json(kind: rules::Kind, extra: &str) -> String {
     let subject = match kind {
         rules::Kind::Like | rules::Kind::Repost => SUBJECT,
         rules::Kind::Follow | rules::Kind::Block => r#""did:plc:x""#,
@@ -93,7 +104,7 @@ fn json(kind: rules::Kind, extra: &str) -> String {
     )
 }
 
-fn uri(n: usize, kind: Option<rules::Kind>) -> String {
+pub(super) fn uri(n: usize, kind: Option<rules::Kind>) -> String {
     let collection = kind.map_or("app.bsky.feed.post", rules::Kind::collection);
     // Spread over the key ranges: the DID starts with one of the plc characters.
     let first = b"234567abcdefghijklmnopqrstuvwxyz"[n % 32] as char;
@@ -105,14 +116,14 @@ fn bump(n: &mut usize, kind: Option<rules::Kind>) -> String {
     uri(*n, kind)
 }
 
-fn post_json(n: usize) -> String {
+pub(super) fn post_json(n: usize) -> String {
     format!(
         r#"{{"$type":"app.bsky.feed.post","text":"post {n} {}","createdAt":"2024"}}"#,
         "x".repeat(200)
     )
 }
 
-async fn uris(c: &Client, table: &str) -> BTreeSet<String> {
+pub(super) async fn uris(c: &Client, table: &str) -> BTreeSet<String> {
     c.query(&format!("SELECT uri::text FROM {table}"), &[])
         .await
         .unwrap()
@@ -122,7 +133,7 @@ async fn uris(c: &Client, table: &str) -> BTreeSet<String> {
 }
 
 /// Every row of a table as text, keyed by URI.
-async fn rows(c: &Client, table: &str) -> BTreeMap<String, String> {
+pub(super) async fn rows(c: &Client, table: &str) -> BTreeMap<String, String> {
     c.query(&format!("SELECT uri::text, r::text FROM {table} r"), &[])
         .await
         .unwrap()
@@ -131,7 +142,7 @@ async fn rows(c: &Client, table: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn prep(mode: Mode, chunk_pages: i64) -> PrepareOpts {
+pub(super) fn prep(mode: Mode, chunk_pages: i64) -> PrepareOpts {
     PrepareOpts {
         mode,
         tablespace: "pg_default".to_owned(),
@@ -142,7 +153,7 @@ fn prep(mode: Mode, chunk_pages: i64) -> PrepareOpts {
     }
 }
 
-fn copy_opts(dir: &Path, workers: usize, max_chunks: Option<usize>) -> CopyOpts {
+pub(super) fn copy_opts(dir: &Path, workers: usize, max_chunks: Option<usize>) -> CopyOpts {
     CopyOpts {
         workers,
         archive: Some(ArchiveOpts {
@@ -156,7 +167,7 @@ fn copy_opts(dir: &Path, workers: usize, max_chunks: Option<usize>) -> CopyOpts 
     }
 }
 
-async fn our_triggers(c: &Client, t: &Target, table: &str) -> i64 {
+pub(super) async fn our_triggers(c: &Client, t: &Target, table: &str) -> i64 {
     c.query_one(
         "SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass($1) AND tgname LIKE 'record_rw_%'",
         &[&t.q(table)],
@@ -168,7 +179,7 @@ async fn our_triggers(c: &Client, t: &Target, table: &str) -> i64 {
 
 /// Loads every closed archive segment back with COPY, into a table shaped
 /// like `record`, and returns its rows.
-async fn load_archive(c: &Client, dir: &Path) -> BTreeMap<String, String> {
+pub(super) async fn load_archive(c: &Client, dir: &Path) -> BTreeMap<String, String> {
     c.batch_execute("DROP TABLE IF EXISTS archive_check; CREATE TABLE archive_check (LIKE record)")
         .await
         .unwrap();

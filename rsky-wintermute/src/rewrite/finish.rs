@@ -528,10 +528,12 @@ pub async fn swap(url: &str, t: &Target, lock_attempts: u32) -> Result<()> {
     info!("swap: caught up {n} logged changes; taking the locks");
     let started = Instant::now();
     let drained: Result<u64> = retry_locks!("swap", lock_attempts, swap_once(c, t, &m, &names));
+    // Outside the log line: a disabled `info!` doesn't evaluate its
+    // arguments, and a failed swap would then return Ok.
+    let drained = drained?;
     info!(
-        "swap: {} is the rewritten table now ({} changes applied under lock, {:.1} s)",
+        "swap: {} is the rewritten table now ({drained} changes applied under lock, {:.1} s)",
         t.table,
-        drained?,
         started.elapsed().as_secs_f64()
     );
     Ok(())
