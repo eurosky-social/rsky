@@ -32,7 +32,12 @@
 //!    its name. From then on triggers keep `<table>_old` in sync (and, for
 //!    `record`, delete there what is deleted from the four own tables), so
 //!    **swap-back** loses nothing.
-//! 7. **drop-old** drops `<table>_old`, only with an explicit go-ahead.
+//! 7. **fill-via** (for `record`, after the swap) puts the saved `via`s
+//!    into the own tables, where rows indexed before wintermute stored
+//!    `via` lack it; `fill-via --check` counts what is still missing.
+//! 8. **drop-old** drops `<table>_old`, only with an explicit go-ahead.
+//! 9. **cleanup** drops the helper tables; the via table only after a
+//!    complete check found nothing missing.
 //!
 //! Why a row can't be copied twice: a chunk is read in one statement that
 //! skips every key the change log holds in that statement's snapshot, and
@@ -45,6 +50,7 @@
 pub mod archive;
 mod copy;
 mod dry_run;
+mod fill_via;
 mod finish;
 mod prepare;
 pub mod rules;
@@ -53,6 +59,8 @@ mod verify;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fill_via;
 #[cfg(test)]
 mod tests_juice;
 
@@ -64,6 +72,9 @@ use tracing::warn;
 
 pub use copy::{ArchiveOpts, CopyOpts, CopyReport, copy};
 pub use dry_run::{DryRunOpts, DryRunReport, KindCounts, dry_run};
+pub use fill_via::{
+    FillCounts, FillViaOpts, FillViaReport, VIA_KINDS, fill_via, parse_kinds, pass_name,
+};
 pub use finish::{
     FreezeOpts, abort, build_indexes, catch_up, cleanup, drop_old, freeze, swap, swap_back,
 };
