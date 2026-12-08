@@ -112,6 +112,15 @@ pub async fn status(c: &Client, t: &Target) -> Result<String> {
         }
     }
 
+    for (pass, done, total, k) in super::fill_via::passes(c, t).await? {
+        let _ = writeln!(
+            out,
+            "{pass}: {done} of {total} chunks; saved vias {}, filled {}, same {}, other {}, \
+             missing {}, newer {}, no own row {}",
+            k.rows, k.filled, k.same, k.other, k.missing, k.newer, k.no_own_row
+        );
+    }
+
     if exists(c, &t.aux("log")).await? {
         let n: i64 = c
             .query_one(&format!("SELECT count(*) FROM {}", t.aux("log")), &[])

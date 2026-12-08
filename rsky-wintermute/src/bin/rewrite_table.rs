@@ -21,7 +21,11 @@
 //! rewrite_table swap                                 # seconds under lock
 //! rewrite_table verify --sample-ranges 20            # during the safety window
 //! rewrite_table swap-back                            # if anything is wrong
+//! rewrite_table fill-via --kinds follow,repost       # saved vias into the own tables
 //! rewrite_table drop-old --confirm                   # after the window, with the go-ahead
+//! rewrite_table fill-via --kinds like                # after `like` is moved
+//! rewrite_table fill-via --check --kinds like,repost,follow
+//! rewrite_table cleanup --drop-via
 //! ```
 //!
 //! `status` shows where it stands. Run it with the service's environment
@@ -36,8 +40,8 @@ use clap::{Parser, Subcommand};
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 use rsky_wintermute::rewrite::{
-    self, ArchiveOpts, CopyOpts, DryRunOpts, FreezeOpts, Mode, PrepareOpts, Target, VerifyOpts,
-    connect,
+    self, ArchiveOpts, CopyOpts, DryRunOpts, FillViaOpts, FreezeOpts, Mode, PrepareOpts, Target,
+    VerifyOpts, connect,
 };
 use tracing::{info, warn};
 
@@ -141,6 +145,34 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         lock_attempts: u32,
     },
+    /// After the swap: writes the saved vias into the own rows that lack
+    /// them (rows indexed before the run's `prepare` only; nothing is
+    /// overwritten). With --check, counts instead and writes nothing.
+    FillVia {
+        /// like, repost, follow (comma-separated).
+        #[arg(long, value_delimiter = ',', required = true)]
+        kinds: Vec<String>,
+        /// Count only; write nothing.
+        #[arg(long)]
+        check: bool,
+        /// Only one chunk in this many (a sample; its own pass).
+        #[arg(long, default_value_t = 1)]
+        every: i64,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Pages of the via table per chunk, when a pass starts.
+        #[arg(long, default_value_t = 1024)]
+        chunk_pages: i64,
+        /// Stop after the chunks in progress once this file exists.
+        #[arg(long)]
+        stop_file: Option<PathBuf>,
+        /// Do at most this many chunks in this run.
+        #[arg(long)]
+        max_chunks: Option<usize>,
+        /// Start the pass over.
+        #[arg(long)]
+        restart: bool,
+    },
     /// Drops the original table after the safety window. Can't be undone.
     DropOld {
         #[arg(long)]
@@ -160,7 +192,8 @@ enum Command {
     },
     /// After drop-old: removes the remaining helper tables.
     Cleanup {
-        /// Also drop the via table (only once its vias are in the own tables).
+        /// Also drop the via table (only after a complete
+        /// `fill-via --check --kinds like,repost,follow` found nothing missing).
         #[arg(long)]
         drop_via: bool,
     },
@@ -318,6 +351,51 @@ async fn main() -> Result<()> {
         }
         Command::Swap { lock_attempts } => rewrite::swap(url, &t, lock_attempts).await?,
         Command::SwapBack { lock_attempts } => rewrite::swap_back(url, &t, lock_attempts).await?,
+        Command::FillVia {
+            kinds,
+            check,
+            every,
+            workers,
+            chunk_pages,
+            stop_file,
+            max_chunks,
+            restart,
+        } => {
+            let stop = Arc::new(AtomicBool::new(false));
+            let on_signal = Arc::clone(&stop);
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    warn!("fill-via: stopping after the chunks in progress");
+                    on_signal.store(true, Ordering::SeqCst);
+                }
+            });
+            let o = FillViaOpts {
+                kinds: rewrite::parse_kinds(&kinds)?,
+                check,
+                every,
+                workers,
+                chunk_pages,
+                stop_file,
+                max_chunks,
+                restart,
+            };
+            let r = rewrite::fill_via(url, &t, &o, stop).await?;
+            let k = r.totals;
+            println!(
+                "{}: {} chunks in this run, {} left; saved vias {}, filled {}, same {}, other {}, \
+                 missing {}, newer {}, no own row {}",
+                r.pass,
+                r.chunks,
+                r.left,
+                k.rows,
+                k.filled,
+                k.same,
+                k.other,
+                k.missing,
+                k.newer,
+                k.no_own_row
+            );
+        }
         Command::DropOld {
             confirm,
             window_days,

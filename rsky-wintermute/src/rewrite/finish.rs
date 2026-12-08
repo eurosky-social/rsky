@@ -699,7 +699,7 @@ async fn abort_once(c: &mut Client, t: &Target) -> Result<()> {
         .await?;
     let mut sql = drop_log_triggers_sql(t, &t.source());
     let _ = writeln!(sql, "DROP TABLE IF EXISTS {};", t.q(&t.new_name()));
-    for part in ["log", "chunk", "slice", "via", "archive", "state"] {
+    for part in ["log", "chunk", "slice", "via", "fill", "archive", "state"] {
         let _ = writeln!(sql, "DROP TABLE IF EXISTS {};", t.aux(part));
     }
     tx.batch_execute(&sql).await?;
@@ -707,8 +707,11 @@ async fn abort_once(c: &mut Client, t: &Target) -> Result<()> {
     Ok(())
 }
 
-/// After `drop-old`: removes the bookkeeping tables. The via table stays
-/// until its rows are in the own tables, unless `drop_via`.
+/// After `drop-old`: removes the bookkeeping tables.
+///
+/// The via table goes too only with `drop_via`, and, if it holds any vias,
+/// only after a complete `fill-via --check` of like, repost and follow found
+/// nothing missing.
 pub async fn cleanup(url: &str, t: &Target, drop_via: bool) -> Result<()> {
     let _lock = lock_job(url, t).await?;
     let mut conn = connect(url).await?;
@@ -717,14 +720,30 @@ pub async fn cleanup(url: &str, t: &Target, drop_via: bool) -> Result<()> {
     if !drop_own_triggers(c, t, 10).await? {
         bail!("an own table stays busy; run cleanup again later");
     }
-    if exists(c, &t.aux("via")).await? && !drop_via {
-        bail!(
-            "{} still exists: move its vias into the own tables first, then pass --drop-via",
-            t.aux_name("via")
-        );
+    if exists(c, &t.aux("via")).await? {
+        if !drop_via {
+            bail!(
+                "{} still exists: move its vias into the own tables first, then pass --drop-via",
+                t.aux_name("via")
+            );
+        }
+        let saved: bool = c
+            .query_one(
+                &format!("SELECT EXISTS (SELECT 1 FROM {})", t.aux("via")),
+                &[],
+            )
+            .await?
+            .get(0);
+        if saved && !super::fill_via::checked_complete(c, t).await? {
+            bail!(
+                "{} can go only after `fill-via --check --kinds like,repost,follow` \
+                 has read every chunk and found nothing missing",
+                t.aux_name("via")
+            );
+        }
     }
     let mut sql = String::new();
-    for part in ["via", "chunk", "slice", "archive", "state"] {
+    for part in ["via", "fill", "chunk", "slice", "archive", "state"] {
         let _ = writeln!(sql, "DROP TABLE IF EXISTS {};", t.aux(part));
     }
     c.batch_execute(&sql).await?;
