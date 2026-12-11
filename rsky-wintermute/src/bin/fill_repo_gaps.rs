@@ -7,8 +7,10 @@
 //! records that are missing or held in an older version. Records already
 //! present are not written again, so a fill costs writes only for the gaps.
 //! A like, repost, follow or block of a subject the account already has one
-//! of is a `duplicate`: the typed tables keep one per subject, so it is
-//! counted and not written.
+//! of is a `duplicate`. A duplicate like is counted and not written. A
+//! duplicate repost, follow or block is counted and written: its typed table
+//! keeps one row per subject, and the indexer keeps the second record aside
+//! to take the row's place when the first is deleted (INF-154).
 //!
 //! Each written record is stamped with its own `createdAt` (capped at now) as
 //! `indexedAt`. Its posts, likes and follows then sort where they were made,
@@ -269,7 +271,8 @@ struct Report {
     /// download or carry no revision; never removed.
     kept: usize,
     /// Likes, reposts, follows and blocks of a subject already held under
-    /// another URI; not written.
+    /// another URI. Likes are not written; the others are written and kept
+    /// aside by the indexer (and also counted in `written`).
     duplicates: usize,
     written: usize,
     deleted: usize,
@@ -828,10 +831,13 @@ async fn fill_one(ctx: &Ctx, did: &str) -> Result<Report> {
     let deleting: HashSet<&str> = deletes.iter().map(String::as_str).collect();
 
     // Read the needed records from the repository. A like, repost, follow or
-    // block of a subject the account already has one of is a duplicate: its
-    // typed table keeps one per subject, so writing it would change nothing.
-    // One whose subject is held only by a record deleted now (an unlike and
-    // a like again, both missed) is written, after that delete.
+    // block of a subject the account already has one of is a duplicate. A
+    // duplicate like is not written. A duplicate repost, follow or block is
+    // written: its typed table refuses it, and the indexer keeps it aside to
+    // take the place of the held one when that is deleted (INF-154). One
+    // whose subject is held only by a record deleted now (an unlike and a
+    // like again, both missed) is not a duplicate; it is written after that
+    // delete.
     let cids: HashMap<&str, _> = leaves
         .iter()
         .map(|leaf| (leaf.key.as_str(), leaf.value))
@@ -871,6 +877,10 @@ async fn fill_one(ctx: &Ctx, did: &str) -> Result<Report> {
             &mut subjects_written,
         ) {
             report.duplicates += 1;
+            if collection == "app.bsky.feed.like" {
+                continue;
+            }
+            to_write.push((n, raw));
             continue;
         }
         match n.need {
@@ -1620,6 +1630,23 @@ mod tests {
         }
     }
 
+    fn follow(rkey: &str, subject: &str) -> RecordCreateOrUpdateOp {
+        RecordCreateOrUpdateOp {
+            action: WriteOpAction::Create,
+            collection: "app.bsky.graph.follow".to_owned(),
+            rkey: rkey.to_owned(),
+            record: serde_json::from_value(follow_json(subject)).unwrap(),
+        }
+    }
+
+    fn follow_json(subject: &str) -> serde_json::Value {
+        serde_json::json!({
+            "$type": "app.bsky.graph.follow",
+            "subject": subject,
+            "createdAt": "2026-07-01T00:00:00.000Z",
+        })
+    }
+
     /// A repository of `did` holding `writes`: the CAR `getRepo` serves, its
     /// revision, and its records' CIDs by `collection/rkey`.
     async fn repo_car(
@@ -1681,6 +1708,8 @@ mod tests {
         let client = pool.get().await.unwrap();
         for sql in [
             "DELETE FROM \"like\" WHERE creator = $1",
+            "DELETE FROM follow WHERE creator = $1",
+            "DELETE FROM wintermute.duplicate_row WHERE creator = $1",
             "DELETE FROM post WHERE creator = $1",
             "DELETE FROM feed_item WHERE \"originatorDid\" = $1",
             "DELETE FROM notification WHERE author = $1",
@@ -1784,6 +1813,85 @@ mod tests {
             } else {
                 assert_eq!(in_record, vec![second]);
             }
+            clean(&pool, did).await;
+        }
+    }
+
+    /// INF-154: a second follow of an account the AppView holds a follow of
+    /// is a duplicate. The fill writes it all the same so that the indexer
+    /// keeps it aside: when the held follow is deleted, the second one takes
+    /// its place, instead of the account no longer following at all.
+    #[tokio::test]
+    async fn a_second_follow_is_kept_to_take_the_place_of_the_held_one() {
+        for skip in [false, true] {
+            let did = "did:plc:fillgapsrefollow";
+            let subject = "did:plc:fillgapsfollowed";
+            let pool = test_pool();
+            clean(&pool, did).await;
+            // Held: the first follow. The repository: both.
+            let first = format!("at://{did}/app.bsky.graph.follow/3maaaaaaaaaa2");
+            let second = format!("at://{did}/app.bsky.graph.follow/3mbbbbbbbbbb2");
+            let (car, _, cids) = repo_car(
+                did,
+                vec![
+                    follow("3maaaaaaaaaa2", subject),
+                    follow("3mbbbbbbbbbb2", subject),
+                ],
+            )
+            .await;
+            let held = IndexJob {
+                uri: first.clone(),
+                cid: cids["app.bsky.graph.follow/3maaaaaaaaaa2"].clone(),
+                action: WriteAction::Create,
+                record: Some(follow_json(subject)),
+                indexed_at: "2026-07-01T00:00:00.000Z".to_owned(),
+                rev: "3aaaaaaaaaaa2".to_owned(),
+                provenance: None,
+            };
+            IndexerManager::process_job(&pool, &held, skip)
+                .await
+                .unwrap();
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", "/xrpc/com.atproto.sync.getRepo")
+                .match_query(mockito::Matcher::Any)
+                .with_body(car)
+                .create_async()
+                .await;
+
+            let ctx = test_ctx(pool.clone(), server.url(), skip);
+            let report = fill_one(&ctx, did).await.unwrap();
+
+            assert_eq!(
+                (report.missing, report.duplicates),
+                (0, 1),
+                "skip {skip}: {report:?}"
+            );
+            let follows = "SELECT uri FROM follow WHERE creator = $1";
+            assert_eq!(
+                uris(&pool, follows, did).await,
+                vec![first.clone()],
+                "skip {skip}: one row per followed account"
+            );
+
+            // The author deletes the follow the AppView held.
+            let unfollow = IndexJob {
+                uri: first,
+                cid: String::new(),
+                action: WriteAction::Delete,
+                record: None,
+                indexed_at: Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+                rev: "3zzzzzzzzzzz2".to_owned(),
+                provenance: None,
+            };
+            IndexerManager::process_job(&pool, &unfollow, skip)
+                .await
+                .unwrap();
+            assert_eq!(
+                uris(&pool, follows, did).await,
+                vec![second],
+                "skip {skip}: the second follow takes the place of the deleted one"
+            );
             clean(&pool, did).await;
         }
     }

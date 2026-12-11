@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// Everything reconciliation persists lives in its own schema, beside the
-/// appview's.
+/// appview's, and so do the duplicates the indexer keeps aside
+/// (`duplicate_row`, see `indexer::duplicates`).
 pub const SCHEMA_DDL: &str = "\
 BEGIN;
 SELECT pg_advisory_xact_lock(hashtext('wintermute.schema'));
@@ -55,6 +56,20 @@ CREATE TABLE IF NOT EXISTS wintermute.reconcile_journal (
     report jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS wintermute.duplicate_row (
+    uri text PRIMARY KEY,
+    collection text NOT NULL,
+    creator text NOT NULL,
+    subject text NOT NULL,
+    duplicate_of text NOT NULL,
+    cid text NOT NULL,
+    rev text NOT NULL,
+    record text NOT NULL,
+    indexed_at text NOT NULL,
+    kept_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS duplicate_row_duplicate_of_idx
+    ON wintermute.duplicate_row (duplicate_of);
 COMMIT;";
 
 /// Where a job's data was obtained, captured before the data itself.

@@ -1158,11 +1158,11 @@ pub async fn copy_insert_quotes(
 pub async fn copy_insert_blocks(
     client: &deadpool_postgres::Client,
     data: &[(String, String, String, String, String, String)], // uri, cid, creator, subject, created_at, indexed_at
-) -> Result<(), WintermuteError> {
+) -> Result<std::collections::HashSet<String>, WintermuteError> {
     use std::time::Instant;
 
     if data.is_empty() {
-        return Ok(());
+        return Ok(std::collections::HashSet::new());
     }
 
     let count = data.len();
@@ -1200,14 +1200,17 @@ pub async fn copy_insert_blocks(
     sink.close().await?;
     let copy_ms = copy_start.elapsed().as_millis();
 
-    // Phase 3: INSERT...ON CONFLICT
+    // Phase 3: INSERT...ON CONFLICT, returning the rows actually inserted so
+    // the caller can tell a block that lost on (creator, subjectDid) from one
+    // that got its row.
     let insert_start = Instant::now();
-    client
-        .execute(
+    let inserted = client
+        .query(
             "INSERT INTO actor_block (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\")
              SELECT uri, cid, creator, subject, created_at, indexed_at
              FROM _bulk_block
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT DO NOTHING
+             RETURNING uri",
             &[],
         )
         .await?;
@@ -1226,7 +1229,7 @@ pub async fn copy_insert_blocks(
         );
     }
 
-    Ok(())
+    Ok(inserted.iter().map(|row| row.get::<_, String>(0)).collect())
 }
 
 /// Bulk insert image embed records into `post_embed_image` or
