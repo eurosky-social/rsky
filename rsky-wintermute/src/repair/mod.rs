@@ -17,6 +17,8 @@ use rsky_repo::storage::memory_blockstore::MemoryBlockstore;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+pub mod own_rows;
+
 pub const POST_COLLECTION: &str = "app.bsky.feed.post";
 
 /// The posts missing from the `post` table that posts sorted in
