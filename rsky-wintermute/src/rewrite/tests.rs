@@ -150,6 +150,7 @@ pub(super) fn prep(mode: Mode, chunk_pages: i64) -> PrepareOpts {
         slice_chars: 1,
         fillfactor: None,
         lock_attempts: 3,
+        via_from: None,
     }
 }
 

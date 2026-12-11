@@ -48,6 +48,14 @@ pub async fn status(c: &Client, t: &Target) -> Result<String> {
         get("mode").unwrap_or_default(),
         get("tablespace").unwrap_or_default()
     );
+    if let Some(from) = get("via_from") {
+        let _ = writeln!(
+            out,
+            "  writes the {} vias {from} saved into rows indexed before {}",
+            get("via_kind").unwrap_or_default(),
+            get("via_cutoff").unwrap_or_default()
+        );
+    }
     for stage in STAGES {
         if let Some(v) = get(stage) {
             let _ = writeln!(out, "  {stage:<14} {v}");
@@ -79,8 +87,19 @@ pub async fn status(c: &Client, t: &Target) -> Result<String> {
         };
         let _ = writeln!(
             out,
-            "chunks: {} of {} done ({pct:.1}% of {} pages); rows {}, kept {}, dropped {}, via saved {}",
-            v[0], v[1], v[3], v[4], v[5], v[6], v[7]
+            "chunks: {} of {} done ({pct:.1}% of {} pages); rows {}, kept {}, dropped {}, via {} {}",
+            v[0],
+            v[1],
+            v[3],
+            v[4],
+            v[5],
+            v[6],
+            if get("via_from").is_some() {
+                "written"
+            } else {
+                "saved"
+            },
+            v[7]
         );
         if v[8] > 0 && v[2] < v[3] {
             #[allow(clippy::cast_precision_loss)]

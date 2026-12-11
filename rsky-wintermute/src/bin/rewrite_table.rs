@@ -23,9 +23,19 @@
 //! rewrite_table swap-back                            # if anything is wrong
 //! rewrite_table fill-via --kinds follow,repost       # saved vias into the own tables
 //! rewrite_table drop-old --confirm                   # after the window, with the go-ahead
-//! rewrite_table fill-via --kinds like                # after `like` is moved
 //! rewrite_table fill-via --check --kinds like,repost,follow
 //! rewrite_table cleanup --drop-via
+//! ```
+//!
+//! `like` is moved as it is after `record`'s `drop-old`, writing the vias
+//! `record` saved as it copies (the same rule as `fill-via`):
+//!
+//! ```text
+//! rewrite_table --table like dry-run --mode keep-all --via-from record --fillfactor 90
+//! rewrite_table --table like prepare --mode keep-all --via-from record \
+//!     --tablespace appview_32k --fillfactor 90
+//! rewrite_table --table like copy                    # then the stages as above
+//! rewrite_table fill-via --check --kinds like,repost,follow   # record's run
 //! ```
 //!
 //! `status` shows where it stands. Run it with the service's environment
@@ -40,8 +50,8 @@ use clap::{Parser, Subcommand};
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 use rsky_wintermute::rewrite::{
-    self, ArchiveOpts, CopyOpts, DryRunOpts, FillViaOpts, FreezeOpts, Mode, PrepareOpts, Target,
-    VerifyOpts, connect,
+    self, ArchiveOpts, CopyOpts, DryRunOpts, FillViaOpts, FreezeOpts, Mode, MoveDryRunOpts,
+    PrepareOpts, Target, VerifyOpts, connect,
 };
 use tracing::{info, warn};
 
@@ -62,8 +72,18 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Counts on a sample what the rules would drop and keep. Writes nothing.
+    /// Counts on a sample what the rules would drop and keep; for a move as
+    /// it is, what it would read and write. Writes nothing.
     DryRun {
+        /// `drop-duplicates` (record) or `keep-all`.
+        #[arg(long, default_value = "drop-duplicates")]
+        mode: String,
+        /// keep-all: the run whose saved vias the move would write (record).
+        #[arg(long)]
+        via_from: Option<String>,
+        /// keep-all: the new table's fill factor (default: the source's).
+        #[arg(long)]
+        fillfactor: Option<u8>,
         #[arg(long, default_value_t = 4)]
         workers: usize,
         #[arg(long, default_value_t = 16_384)]
@@ -91,6 +111,10 @@ enum Command {
         fillfactor: Option<u8>,
         #[arg(long, default_value_t = 30)]
         lock_attempts: u32,
+        /// keep-all of like, repost or follow: write the vias this run saved
+        /// (record) into the rows that may take them, as the copy goes.
+        #[arg(long)]
+        via_from: Option<String>,
     },
     /// Copies the chunks not done yet.
     Copy {
@@ -219,19 +243,38 @@ async fn main() -> Result<()> {
 
     match args.command {
         Command::DryRun {
+            mode,
+            via_from,
+            fillfactor,
             workers,
             chunk_pages,
             every,
             zstd_level,
-        } => {
-            let o = DryRunOpts {
-                workers,
-                chunk_pages,
-                every,
-                level: zstd_level,
-            };
-            print_dry_run(&rewrite::dry_run(url, &t, &o).await?);
-        }
+        } => match Mode::parse(&mode) {
+            Some(Mode::DropDuplicates) => {
+                if via_from.is_some() || fillfactor.is_some() {
+                    bail!("--via-from and --fillfactor are for --mode keep-all");
+                }
+                let o = DryRunOpts {
+                    workers,
+                    chunk_pages,
+                    every,
+                    level: zstd_level,
+                };
+                print_dry_run(&rewrite::dry_run(url, &t, &o).await?);
+            }
+            Some(Mode::KeepAll) => {
+                let o = MoveDryRunOpts {
+                    workers,
+                    chunk_pages,
+                    every,
+                    fillfactor,
+                    via_from,
+                };
+                print_move_dry_run(&rewrite::dry_run_move(url, &t, &o).await?);
+            }
+            None => bail!("--mode is drop-duplicates or keep-all"),
+        },
         Command::Prepare {
             mode,
             tablespace,
@@ -239,6 +282,7 @@ async fn main() -> Result<()> {
             slice_chars,
             fillfactor,
             lock_attempts,
+            via_from,
         } => {
             let Some(mode) = Mode::parse(&mode) else {
                 bail!("--mode is drop-duplicates or keep-all");
@@ -250,6 +294,7 @@ async fn main() -> Result<()> {
                 slice_chars,
                 fillfactor,
                 lock_attempts,
+                via_from,
             };
             rewrite::prepare(url, &t, &o).await?;
         }
@@ -481,5 +526,47 @@ fn print_dry_run(r: &rewrite::DryRunReport) {
         per_second(r.lookups, r.wall_seconds),
         est(r.lookups) / 1e9,
         r.wall_seconds * scale / 86_400.0
+    );
+}
+
+fn print_move_dry_run(r: &rewrite::MoveDryRunReport) {
+    let scale = r.scale();
+    #[allow(clippy::cast_precision_loss)]
+    let est = |n: u64| n as f64 * scale;
+    println!(
+        "sample: {} chunks, {} of {} pages (scale x{scale:.1}), {} rows",
+        r.chunks, r.pages_read, r.pages_total, r.rows
+    );
+    #[allow(clippy::cast_precision_loss)]
+    let heap_now = r.pages_total as f64 * 8192.0;
+    println!(
+        "heap now {:.2} TB; new heap at fill factor {}, estimated: {:.2} TB as the rows are, {:.2} TB with the vias",
+        heap_now / 1e12,
+        r.fillfactor,
+        r.heap_bytes(false) * scale / 1e12,
+        r.heap_bytes(true) * scale / 1e12
+    );
+    if let Some((from, cutoff)) = &r.via {
+        println!("vias {from} saved, for rows indexed before {cutoff}:");
+        println!("month\tmay take one\thave one");
+        for (month, m) in &r.months {
+            println!("{month}\t{}\t{}", m.eligible, m.filled);
+        }
+        println!(
+            "whole table, estimated: {:.2}B rows may take a via, {:.1}M would get one ({:.2} GB more)",
+            est(r.eligible()) / 1e9,
+            est(r.filled()) / 1e6,
+            est(r.via_bytes) / 1e9
+        );
+    }
+    println!(
+        "reading the chunks {:.1} s, again with the via lookups {:.1} s (summed over the workers)",
+        r.read_seconds, r.lookup_seconds
+    );
+    println!(
+        "{} workers, {:.1} s wall clock; whole table at this pace: {:.1} hours of reading",
+        r.workers,
+        r.wall_seconds,
+        r.wall_seconds * scale / 3600.0
     );
 }

@@ -14,18 +14,18 @@ use super::tests::{Db, copy_opts, fresh, json, post_json, prep, put_own, put_rec
 use super::*;
 
 /// Indexed long after any `prepare`: a record deleted and created again.
-const LATER: &str = "2099-01-01T00:00:00.000Z";
+pub(super) const LATER: &str = "2099-01-01T00:00:00.000Z";
 
-struct Run {
-    db: Db,
+pub(super) struct Run {
+    pub(super) db: Db,
     _archive: tempfile::TempDir,
     /// Every saved via: URI → (via, via CID).
-    saved: BTreeMap<String, (String, String)>,
+    pub(super) saved: BTreeMap<String, (String, String)>,
     /// Own rows of the three kinds without a saved via.
-    plain: Vec<(Kind, String)>,
+    pub(super) plain: Vec<(Kind, String)>,
 }
 
-fn via_of(n: usize) -> (String, String) {
+pub(super) fn via_of(n: usize) -> (String, String) {
     (
         format!("at://did:plc:y/app.bsky.feed.repost/v{n}"),
         format!("bafyv{n}"),
@@ -40,7 +40,7 @@ fn via_json(n: usize) -> String {
 /// `n` likes with a via, reposts with one on every second, follows on every
 /// third, blocks and posts; their own rows from before wintermute stored
 /// `via`. Runs the rewrite up to the catch-up.
-async fn up_to_swap(name: &str, n: usize) -> Run {
+pub(super) async fn up_to_swap(name: &str, n: usize) -> Run {
     let db = fresh(name).await;
     let c = &db.c;
     let mut saved = BTreeMap::new();
@@ -88,13 +88,13 @@ async fn up_to_swap(name: &str, n: usize) -> Run {
     }
 }
 
-async fn swapped(name: &str, n: usize) -> Run {
+pub(super) async fn swapped(name: &str, n: usize) -> Run {
     let fx = up_to_swap(name, n).await;
     swap(&fx.db.url, &fx.db.t, 3).await.unwrap();
     fx
 }
 
-fn opts(kinds: &[Kind], check: bool) -> FillViaOpts {
+pub(super) fn opts(kinds: &[Kind], check: bool) -> FillViaOpts {
     FillViaOpts {
         kinds: kinds.to_vec(),
         check,
@@ -107,14 +107,18 @@ fn opts(kinds: &[Kind], check: bool) -> FillViaOpts {
     }
 }
 
-async fn go(db: &Db, o: &FillViaOpts) -> FillViaReport {
+pub(super) async fn go(db: &Db, o: &FillViaOpts) -> FillViaReport {
     fill_via(&db.url, &db.t, o, Arc::new(AtomicBool::new(false)))
         .await
         .unwrap()
 }
 
 /// `via` and `viaCid` of one own row, `None` if the row is gone.
-async fn own_via(c: &Client, kind: Kind, u: &str) -> Option<(Option<String>, Option<String>)> {
+pub(super) async fn own_via(
+    c: &Client,
+    kind: Kind,
+    u: &str,
+) -> Option<(Option<String>, Option<String>)> {
     c.query_opt(
         &format!(
             "SELECT via::text, \"viaCid\"::text FROM {} WHERE uri = $1",
