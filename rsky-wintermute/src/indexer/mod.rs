@@ -1,5 +1,6 @@
 pub(crate) mod bulk;
 mod calendar;
+mod duplicates;
 mod media_time;
 mod tests;
 
@@ -1473,6 +1474,7 @@ impl IndexerManager {
                             record_json,
                             &job.cid,
                             &job.indexed_at,
+                            &job.rev,
                         )
                         .await?;
                     }
@@ -1485,6 +1487,7 @@ impl IndexerManager {
                             record_json,
                             &job.cid,
                             &job.indexed_at,
+                            &job.rev,
                         )
                         .await?;
                     }
@@ -1497,6 +1500,7 @@ impl IndexerManager {
                             record_json,
                             &job.cid,
                             &job.indexed_at,
+                            &job.rev,
                         )
                         .await?;
                     }
@@ -1761,6 +1765,18 @@ impl IndexerManager {
                         calendar::delete_rsvp(client, did.as_str(), rkey.as_str()).await?;
                     }
                     _ => {}
+                }
+
+                // A deleted follow, repost or block: forget it if it was kept
+                // as a duplicate, and put the oldest duplicate kept for it in
+                // its place (INF-154).
+                if duplicates::pair_table(&collection).is_some() {
+                    let uri = AtUri::new(format!("at://{did}/{collection}/{rkey}"), None)
+                        .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?
+                        .to_string();
+                    let uris = [uri];
+                    duplicates::forget(client, &uris, std::slice::from_ref(&job.rev)).await?;
+                    Self::promote_duplicates(client, &collection, &uris).await?;
                 }
             }
         }
@@ -2306,6 +2322,14 @@ impl IndexerManager {
                             .await?;
                         }
                     }
+                }
+                // Deleted follows, reposts and blocks: forget those kept as
+                // duplicates, and put the oldest duplicate kept for each
+                // deleted one in its place (INF-154).
+                if duplicates::pair_table(collection).is_some() {
+                    let group_revs: Vec<String> = group.iter().map(|p| p.job.rev.clone()).collect();
+                    duplicates::forget(&client, &group_uris, &group_revs).await?;
+                    Self::promote_duplicates(&client, collection, &group_uris).await?;
                 }
                 Ok(())
             }
@@ -3933,7 +3957,8 @@ impl IndexerManager {
             bulk::copy_insert_follows(client, &follow_data, compute_agg),
             Self::insert_notifications_pooled(pool, &notif_rows, compute_agg)
         );
-        insert_result?;
+        let applied = insert_result?;
+        Self::keep_batch_duplicates(client, "app.bsky.graph.follow", jobs, &applied).await?;
         notif_result
     }
 
@@ -4012,12 +4037,14 @@ impl IndexerManager {
 
         let (insert_result, notif_result) = futures::join!(
             async {
-                bulk::copy_insert_reposts(client, &repost_data, compute_agg).await?;
-                bulk::copy_insert_feed_items(client, &feed_item_data).await
+                let applied = bulk::copy_insert_reposts(client, &repost_data, compute_agg).await?;
+                bulk::copy_insert_feed_items(client, &feed_item_data).await?;
+                Ok::<_, WintermuteError>(applied)
             },
             Self::insert_notifications_pooled(pool, &notif_rows, compute_agg)
         );
-        insert_result?;
+        let applied = insert_result?;
+        Self::keep_batch_duplicates(client, "app.bsky.feed.repost", jobs, &applied).await?;
         notif_result
     }
 
@@ -4056,7 +4083,8 @@ impl IndexerManager {
             }
         }
 
-        bulk::copy_insert_blocks(client, &block_data).await
+        let applied = bulk::copy_insert_blocks(client, &block_data).await?;
+        Self::keep_batch_duplicates(client, "app.bsky.graph.block", jobs, &applied).await
     }
 
     pub async fn process_label_event(
@@ -4835,6 +4863,7 @@ impl IndexerManager {
         record: &serde_json::Value,
         cid: &str,
         indexed_at: &str,
+        rev: &str,
     ) -> Result<(), WintermuteError> {
         let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.follow/{rkey}"), None)
             .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
@@ -4863,7 +4892,21 @@ impl IndexerManager {
             )
             .await?;
 
-        if row_count > 0 {
+        if row_count == 0 {
+            // Lost on (creator, subjectDid) or already indexed: keep it aside
+            // if another follow holds the pair (INF-154).
+            if let Some(candidate) = duplicates::Candidate::new(
+                "app.bsky.graph.follow",
+                &uri,
+                did,
+                cid,
+                rev,
+                indexed_at,
+                record,
+            ) {
+                duplicates::keep(client, "app.bsky.graph.follow", &[candidate]).await?;
+            }
+        } else {
             if let Err(e) = client
                 .execute(
                     "INSERT INTO notification (did, author, \"recordUri\", \"recordCid\", reason, \"reasonSubject\", \"sortAt\")
@@ -4948,6 +4991,7 @@ impl IndexerManager {
         record: &serde_json::Value,
         cid: &str,
         indexed_at: &str,
+        rev: &str,
     ) -> Result<(), WintermuteError> {
         let uri_obj = AtUri::new(format!("at://{did}/app.bsky.feed.repost/{rkey}"), None)
             .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
@@ -4978,6 +5022,22 @@ impl IndexerManager {
                 &[&uri, &cid, &did, &subject, &subject_cid, &via, &via_cid, &created_at, &indexed_at],
             )
             .await?;
+
+        if row_count == 0 {
+            // Lost on (creator, subject) or already indexed: keep it aside if
+            // another repost holds the pair (INF-154).
+            if let Some(candidate) = duplicates::Candidate::new(
+                "app.bsky.feed.repost",
+                &uri,
+                did,
+                cid,
+                rev,
+                indexed_at,
+                record,
+            ) {
+                duplicates::keep(client, "app.bsky.feed.repost", &[candidate]).await?;
+            }
+        }
 
         // sortAt is the earlier of indexedAt and createdAt
         let sort_at = if indexed_at < created_at {
@@ -5088,6 +5148,7 @@ impl IndexerManager {
         record: &serde_json::Value,
         cid: &str,
         indexed_at: &str,
+        rev: &str,
     ) -> Result<(), WintermuteError> {
         let uri_obj = AtUri::new(format!("at://{did}/app.bsky.graph.block/{rkey}"), None)
             .map_err(|e| WintermuteError::Other(format!("invalid uri: {e}")))?;
@@ -5106,7 +5167,7 @@ impl IndexerManager {
             }
         }
 
-        client
+        let row_count = client
             .execute(
                 "INSERT INTO actor_block (uri, cid, creator, \"subjectDid\", \"createdAt\", \"indexedAt\")
                  VALUES ($1, $2, $3, $4, $5, $6)
@@ -5114,6 +5175,22 @@ impl IndexerManager {
                 &[&uri, &cid, &did, &subject, &created_at, &indexed_at],
             )
             .await?;
+
+        if row_count == 0 {
+            // Lost on (creator, subjectDid) or already indexed: keep it aside
+            // if another block holds the pair (INF-154).
+            if let Some(candidate) = duplicates::Candidate::new(
+                "app.bsky.graph.block",
+                &uri,
+                did,
+                cid,
+                rev,
+                indexed_at,
+                record,
+            ) {
+                duplicates::keep(client, "app.bsky.graph.block", &[candidate]).await?;
+            }
+        }
 
         Ok(())
     }

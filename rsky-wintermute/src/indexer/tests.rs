@@ -3636,6 +3636,27 @@ mod indexer_tests {
         create: bool,
         rev: &str,
     ) -> crate::types::IndexJob {
+        own_table_job_at(
+            collection,
+            creator,
+            "deltest",
+            post,
+            subject_did,
+            create,
+            rev,
+        )
+    }
+
+    /// [`own_table_job`] for the record at `rkey`.
+    fn own_table_job_at(
+        collection: &str,
+        creator: &str,
+        rkey: &str,
+        post: &str,
+        subject_did: &str,
+        create: bool,
+        rev: &str,
+    ) -> crate::types::IndexJob {
         let cid = "bafyreihhl5mpvjkrhnnagen2fomozzhnhhdq2jr6cego2nzbvmwewv5rd4";
         let ts = "2026-08-04T00:00:00.000Z";
         let record = if matches!(collection, "app.bsky.feed.like" | "app.bsky.feed.repost") {
@@ -3644,7 +3665,7 @@ mod indexer_tests {
             serde_json::json!({"$type": collection, "subject": subject_did, "createdAt": ts})
         };
         crate::types::IndexJob {
-            uri: format!("at://{creator}/{collection}/deltest"),
+            uri: format!("at://{creator}/{collection}/{rkey}"),
             cid: if create {
                 cid.to_owned()
             } else {
@@ -3792,6 +3813,202 @@ mod indexer_tests {
             }
         }
         cleanup_test_data(&pool, author).await;
+        assert!(
+            failures.is_empty(),
+            "{} failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// The own-table rows of `creator` (uris, sorted) and the count that
+    /// should match them: followersCount of the subject for follows,
+    /// repostCount of the post for reposts, the row count for blocks.
+    async fn pair_state(
+        pool: &Pool,
+        table: &str,
+        creator: &str,
+        post: &str,
+        subject: &str,
+    ) -> (Vec<String>, i64) {
+        let client = pool.get().await.unwrap();
+        let mut uris: Vec<String> = client
+            .query(
+                &format!("SELECT uri FROM \"{table}\" WHERE creator = $1"),
+                &[&creator],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        uris.sort();
+        let count = match table {
+            "follow" => client
+                .query_one(
+                    "SELECT COALESCE((SELECT \"followersCount\" FROM profile_agg WHERE did = $1), 0)::int8",
+                    &[&subject],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            "repost" => client
+                .query_one(
+                    "SELECT COALESCE((SELECT \"repostCount\" FROM post_agg WHERE uri = $1), 0)::int8",
+                    &[&post],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            _ => i64::try_from(uris.len()).unwrap(),
+        };
+        (uris, count)
+    }
+
+    /// Removes everything the duplicate tests wrote for `creator`.
+    async fn cleanup_pair(pool: &Pool, table: &str, creator: &str, post: &str, subject: &str) {
+        cleanup_test_data(pool, creator).await;
+        let client = pool.get().await.unwrap();
+        let prefix = format!("at://{creator}/%");
+        for (sql, arg) in [
+            (
+                format!("DELETE FROM \"{table}\" WHERE creator = $1"),
+                creator,
+            ),
+            (
+                "DELETE FROM feed_item WHERE \"originatorDid\" = $1".to_owned(),
+                creator,
+            ),
+            ("DELETE FROM record WHERE did = $1".to_owned(), creator),
+            ("DELETE FROM post_agg WHERE uri = $1".to_owned(), post),
+            ("DELETE FROM profile_agg WHERE did = $1".to_owned(), subject),
+            ("DELETE FROM profile_agg WHERE did = $1".to_owned(), creator),
+            (
+                "DELETE FROM wintermute.duplicate_row WHERE uri LIKE $1".to_owned(),
+                prefix.as_str(),
+            ),
+        ] {
+            drop(client.execute(&sql, &[&arg]).await);
+        }
+    }
+
+    /// INF-154: a repo can hold two follows, reposts or blocks of the same
+    /// subject. Their own tables keep one row per (creator, subject), so the
+    /// later record loses on that unique key. When the first is deleted the
+    /// later one must take its place, as in the Bluesky appview: it used to
+    /// be dropped for good, so the follow or repost vanished from the appview
+    /// while the author's repo still held it. Likes are left out: in
+    /// production `like_unique_subject` is not unique, so a duplicate like is
+    /// a row of its own.
+    #[tokio::test]
+    async fn duplicate_takes_the_place_of_a_deleted_first_record() {
+        let pool = setup_test_pool();
+        // (collection, own table, short name)
+        let types = [
+            ("app.bsky.feed.repost", "repost", "repost"),
+            ("app.bsky.graph.follow", "follow", "follow"),
+            ("app.bsky.graph.block", "actor_block", "block"),
+        ];
+        // How the creates run: one job at a time, one batch per job, or all
+        // creates in one batch. Deletes always run one at a time in the mode.
+        let modes = ["single", "batch", "together"];
+        let mut failures = Vec::new();
+        for (collection, table, short) in types {
+            for mode in modes {
+                for skip in [false, true] {
+                    let tag = format!("{short}-{mode}-{skip}");
+                    let creator = format!("did:plc:wintermute-test-dup-{tag}");
+                    let subject = format!("did:plc:wintermute-test-dupsubject-{tag}");
+                    let post = format!("at://{subject}/app.bsky.feed.post/dup-{tag}");
+                    cleanup_pair(&pool, table, &creator, &post, &subject).await;
+                    let client = pool.get().await.unwrap();
+                    for did in [creator.as_str(), subject.as_str()] {
+                        client
+                            .execute(
+                                "INSERT INTO actor (did, \"indexedAt\") VALUES ($1, NOW()) \
+                                 ON CONFLICT (did) DO NOTHING",
+                                &[&did],
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    drop(client);
+
+                    let job = |rkey: &str, create: bool, rev: &str| {
+                        own_table_job_at(collection, &creator, rkey, &post, &subject, create, rev)
+                    };
+                    let uri = |rkey: &str| format!("at://{creator}/{collection}/{rkey}");
+                    let creates = [
+                        job("dupa", true, "3a"),
+                        job("dupb", true, "3b"),
+                        job("dupc", true, "3c"),
+                    ];
+                    if mode == "together" {
+                        let batch: Vec<(Vec<u8>, crate::types::IndexJob)> = creates
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, j)| (format!("k{i}").into_bytes(), j))
+                            .collect();
+                        let (results, failed) =
+                            IndexerManager::process_jobs_batch(&pool, &batch, false, skip).await;
+                        assert!(
+                            !failed && results.iter().all(|(_, r)| r.is_ok()),
+                            "{results:?}"
+                        );
+                    } else {
+                        for j in creates {
+                            run_one(&pool, j, mode == "batch", skip).await;
+                        }
+                    }
+                    let mut check = |step: &str, state: (Vec<String>, i64), want: Vec<String>| {
+                        let want_count = i64::try_from(want.len()).unwrap();
+                        if state != (want.clone(), want_count) {
+                            failures.push(format!(
+                                "{tag} {step}: rows {:?} count {}, want {want:?} count {want_count}",
+                                state.0, state.1
+                            ));
+                        }
+                    };
+                    check(
+                        "after the creates",
+                        pair_state(&pool, table, &creator, &post, &subject).await,
+                        vec![uri("dupa")],
+                    );
+                    for (rkey, rev, want) in [
+                        ("dupa", "3d", vec![uri("dupb")]),
+                        ("dupb", "3e", vec![uri("dupc")]),
+                        ("dupc", "3f", vec![]),
+                    ] {
+                        run_one(&pool, job(rkey, false, rev), mode != "single", skip).await;
+                        check(
+                            &format!("after deleting {rkey}"),
+                            pair_state(&pool, table, &creator, &post, &subject).await,
+                            want,
+                        );
+                    }
+                    cleanup_pair(&pool, table, &creator, &post, &subject).await;
+
+                    // A deleted duplicate must not come back when the first
+                    // record goes too.
+                    for j in [job("dupa", true, "3a"), job("dupb", true, "3b")] {
+                        run_one(&pool, j, mode != "single", skip).await;
+                    }
+                    run_one(&pool, job("dupb", false, "3c"), mode != "single", skip).await;
+                    check(
+                        "after deleting the duplicate",
+                        pair_state(&pool, table, &creator, &post, &subject).await,
+                        vec![uri("dupa")],
+                    );
+                    run_one(&pool, job("dupa", false, "3d"), mode != "single", skip).await;
+                    check(
+                        "after deleting the duplicate, then the first",
+                        pair_state(&pool, table, &creator, &post, &subject).await,
+                        vec![],
+                    );
+                    cleanup_pair(&pool, table, &creator, &post, &subject).await;
+                }
+            }
+        }
         assert!(
             failures.is_empty(),
             "{} failures:\n{}",

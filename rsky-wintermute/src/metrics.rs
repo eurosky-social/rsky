@@ -384,6 +384,15 @@ pub static INDEXER_ADMISSION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .unwrap()
 });
 
+pub static INDEXER_DUPLICATES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "indexer_duplicates_total",
+        "Follows, reposts and blocks of an already-held subject: kept aside, or promoted when the first one was deleted",
+        &["event"]
+    )
+    .unwrap()
+});
+
 pub static INDEXER_STALE_WRITES_SKIPPED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter!(
         "indexer_stale_writes_skipped_total",
