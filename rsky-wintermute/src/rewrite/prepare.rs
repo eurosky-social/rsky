@@ -9,8 +9,8 @@ use tokio_postgres::Client;
 use tracing::{info, warn};
 
 use super::{
-    LOCK_TIMEOUT, Mode, RECORD_COLUMNS, Target, connect, exists, ident, is_lock_error, literal,
-    lock_job, state_get, state_set,
+    LOCK_TIMEOUT, Mode, RECORD_COLUMNS, Target, ViaFill, connect, exists, ident, is_lock_error,
+    literal, lock_job, state_get, state_set,
 };
 use crate::rewrite::rules::Kind;
 
@@ -29,6 +29,9 @@ pub struct PrepareOpts {
     pub fillfactor: Option<u8>,
     /// Lock attempts for the triggers, 2 s each.
     pub lock_attempts: u32,
+    /// For a move of `like`, `repost` or `follow`: the run whose saved vias
+    /// the copy writes (`record`). See [`super::ViaFill`].
+    pub via_from: Option<String>,
 }
 
 #[derive(Debug)]
@@ -89,12 +92,29 @@ pub async fn prepare(url: &str, t: &Target, o: &PrepareOpts) -> Result<()> {
     if !ts_found {
         bail!("tablespace {} doesn't exist", o.tablespace);
     }
+    if o.via_from.is_some() && o.mode != Mode::KeepAll {
+        bail!("--via-from is for a move as it is (keep-all)");
+    }
     let src = inspect(c, t, o.mode).await?;
+    let via = match &o.via_from {
+        None => None,
+        Some(from) => {
+            let v = ViaFill::resolve(&*c, t, from).await?;
+            if src.key != "uri" {
+                bail!("{} must be keyed by uri to take saved vias", t.source());
+            }
+            info!(
+                "prepare: the copy writes the {} vias {from} saved into rows indexed before {}",
+                v.kind, v.cutoff
+            );
+            Some(v)
+        }
+    };
 
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match create(c, t, o, &src).await {
+        match create(c, t, o, &src, via.as_ref()).await {
             Ok(()) => break,
             Err(e) if is_lock_error(&e) && attempt < o.lock_attempts => {
                 warn!(
@@ -332,7 +352,13 @@ async fn inspect(c: &Client, t: &Target, mode: Mode) -> Result<Source> {
 }
 
 /// One transaction: helper tables, the new table, the triggers.
-async fn create(c: &mut Client, t: &Target, o: &PrepareOpts, src: &Source) -> Result<()> {
+async fn create(
+    c: &mut Client,
+    t: &Target,
+    o: &PrepareOpts,
+    src: &Source,
+    via: Option<&ViaFill>,
+) -> Result<()> {
     let tx = c.transaction().await?;
     tx.batch_execute(&aux_sql(t, &o.tablespace)).await?;
     tx.batch_execute(&new_table_sql(t, o, src)).await?;
@@ -349,6 +375,12 @@ async fn create(c: &mut Client, t: &Target, o: &PrepareOpts, src: &Source) -> Re
     state_set(&tx, t, "tablespace", &o.tablespace).await?;
     state_set(&tx, t, "key", &src.key).await?;
     state_set(&tx, t, "columns", &serde_json::to_string(&columns)?).await?;
+    if let Some(v) = via {
+        state_set(&tx, t, "via_from", &v.from).await?;
+        state_set(&tx, t, "via_table", &v.table).await?;
+        state_set(&tx, t, "via_kind", &v.kind).await?;
+        state_set(&tx, t, "via_cutoff", &v.cutoff).await?;
+    }
     state_set(&tx, t, "triggers_at", &now(&tx).await?).await?;
     tx.commit().await?;
     Ok(())

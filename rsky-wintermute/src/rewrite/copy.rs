@@ -702,33 +702,45 @@ pub async fn write_records(c: &Transaction<'_>, table: &str, rows: &[RecordRow])
     Ok(())
 }
 
-/// One chunk, every row, copied inside the database.
+/// One chunk, every row, copied inside the database; with a [`ViaFill`],
+/// the saved vias written into the rows that may take them (counted as
+/// `via`).
+///
+/// [`ViaFill`]: super::ViaFill
 async fn copy_keep(c: &mut Client, sh: &Shared, chunk: Chunk) -> Result<Counts> {
     let started = Instant::now();
     let t = &sh.t;
     let cols = sh.m.column_list();
     let tx = chunk_transaction(c, false).await?;
-    let n: i64 = tx
-        .query_one(
-            &format!(
-                "WITH ins AS (INSERT INTO {new} ({cols}) SELECT {cols} FROM {src} r WHERE {range} \
-                 AND NOT EXISTS (SELECT 1 FROM {log} l WHERE l.key = r.{key}::text) RETURNING 1) \
-                 SELECT count(*) FROM ins",
-                new = t.q(&t.new_name()),
-                src = t.source(),
-                range = tid_range(chunk),
-                log = t.aux("log"),
-                key = ident(&sh.m.key),
-            ),
-            &[],
+    let (new, src, range) = (t.q(&t.new_name()), t.source(), tid_range(chunk));
+    let unlogged = format!(
+        "NOT EXISTS (SELECT 1 FROM {} l WHERE l.key = r.{}::text)",
+        t.aux("log"),
+        ident(&sh.m.key)
+    );
+    let sql = if sh.m.via.is_some() {
+        format!(
+            "WITH s AS (SELECT {select}, sv.via IS NOT NULL AS rw_filled FROM {src} r{join} \
+                        WHERE {range} AND {unlogged}), \
+             ins AS (INSERT INTO {new} ({cols}) SELECT {cols} FROM s RETURNING 1) \
+             SELECT (SELECT count(*) FROM ins), (SELECT count(*) FROM s WHERE rw_filled)",
+            select = sh.m.select_list("r"),
+            join = sh.m.via_join("r"),
         )
-        .await?
-        .get(0);
+    } else {
+        format!(
+            "WITH ins AS (INSERT INTO {new} ({cols}) SELECT {cols} FROM {src} r \
+                          WHERE {range} AND {unlogged} RETURNING 1) \
+             SELECT count(*), 0::bigint FROM ins"
+        )
+    };
+    let row = tx.query_one(&sql, &[]).await?;
     check_source(&tx, t).await?;
-    let n = u64::try_from(n)?;
+    let n = u64::try_from(row.get::<_, i64>(0))?;
     let counts = Counts {
         rows: n,
         kept: n,
+        via: u64::try_from(row.get::<_, i64>(1))?,
         ..Counts::default()
     };
     finish_chunk(&tx, t, chunk, &counts, None, None, started).await?;

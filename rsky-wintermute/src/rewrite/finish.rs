@@ -234,9 +234,13 @@ async fn apply_batch(
         &[&keys],
     )
     .await?;
+    // The source's current row, with a saved via where a move takes them.
     tx.execute(
         &format!(
-            "INSERT INTO {dst} ({cols}) SELECT {cols} FROM {src} WHERE {key} = ANY($1::text[])"
+            "INSERT INTO {dst} ({cols}) SELECT {select} FROM {src} r{join} \
+             WHERE r.{key} = ANY($1::text[])",
+            select = m.select_list("r"),
+            join = m.via_join("r"),
         ),
         &[&keys],
     )

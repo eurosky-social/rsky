@@ -252,14 +252,7 @@ pub async fn fill_via(
     }
     control.batch_execute(&fill_table_sql(t)).await?;
     check_via_table(&control, t, o.restart).await?;
-    let prepared = need(&control, t, "prepared_at", "prepare").await?;
-    let cutoff: String = control
-        .query_one(
-            "SELECT to_char($1::text::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
-            &[&prepared],
-        )
-        .await?
-        .get(0);
+    let cutoff = cutoff(&control, t).await?;
     let pass = pass_name(o.check, &kinds, o.every);
 
     if o.restart {
@@ -341,6 +334,18 @@ pub async fn fill_via(
         left,
         totals,
     })
+}
+
+/// The run's `prepare`, written as `indexedAt` writes time: own rows
+/// indexed before it may take a saved via.
+pub async fn cutoff(c: &(impl GenericClient + Sync), t: &Target) -> Result<String> {
+    let prepared = need(c, t, "prepared_at", "prepare").await?;
+    Ok(c.query_one(
+        "SELECT to_char($1::text::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
+        &[&prepared],
+    )
+    .await?
+    .get(0))
 }
 
 /// The side table must be the one the passes' page ranges were made for.

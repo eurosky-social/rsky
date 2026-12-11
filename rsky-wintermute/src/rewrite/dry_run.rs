@@ -4,6 +4,10 @@
 //! code, own-table lookups included, so it also measures how long those
 //! take. And it measures the archive: the dropped rows as CSV, and
 //! compressed.
+//!
+//! For a move as it is (`keep-all`), [`dry_run_move`] measures the reads,
+//! the new heap at the fill factor and, with saved vias, how many rows
+//! would take one and how long the lookups take.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -15,7 +19,7 @@ use tokio_postgres::Client;
 use tracing::info;
 
 use super::copy::{LOOKUP_PLANNER, chunk_transaction, read_chunk, sort_rows};
-use super::{RECORD_COLUMNS, Target, connect};
+use super::{RECORD_COLUMNS, Target, ViaFill, connect, exists};
 
 #[derive(Debug, Clone)]
 pub struct DryRunOpts {
@@ -118,21 +122,12 @@ pub async fn dry_run(url: &str, t: &Target, o: &DryRunOpts) -> Result<DryRunRepo
     if o.chunk_pages < 1 || o.every < 1 {
         bail!("chunk pages and the sampling step must be at least 1");
     }
-    let pages: i64 = control
-        .query_one(
-            "SELECT (pg_relation_size(to_regclass($1)) / current_setting('block_size')::bigint)::bigint",
-            &[&t.source()],
-        )
-        .await?
-        .get(0);
-    let chunks = (pages + o.chunk_pages - 1) / o.chunk_pages;
-    let picked: VecDeque<(i64, i64)> = (0..chunks)
-        .filter(|i| i % o.every == o.every / 2 || (chunks <= o.every / 2 && *i == 0))
-        .map(|i| (i * o.chunk_pages, ((i + 1) * o.chunk_pages).min(pages)))
-        .collect();
+    let pages = source_pages(&control, t).await?;
+    let picked = pick_chunks(pages, o.chunk_pages, o.every);
     info!(
-        "dry-run: {} of {chunks} chunks ({pages} pages) with {} workers",
+        "dry-run: {} chunks of {} pages each ({pages} pages) with {} workers",
         picked.len(),
+        o.chunk_pages,
         o.workers
     );
     let started = Instant::now();
@@ -223,5 +218,260 @@ async fn sample_chunk(
     if !csv.is_empty() {
         rep.zstd_bytes = zstd::bulk::compress(&csv, level)?.len() as u64;
     }
+    Ok(rep)
+}
+
+/// The source's size in pages.
+async fn source_pages(c: &Client, t: &Target) -> Result<i64> {
+    Ok(c.query_one(
+        "SELECT (pg_relation_size(to_regclass($1)) / current_setting('block_size')::bigint)::bigint",
+        &[&t.source()],
+    )
+    .await?
+    .get(0))
+}
+
+/// One chunk in `every`, from the middle of each run of `every` (the first
+/// chunk if there are fewer), as `(first page, end page)`.
+fn pick_chunks(pages: i64, chunk_pages: i64, every: i64) -> VecDeque<(i64, i64)> {
+    let chunks = (pages + chunk_pages - 1) / chunk_pages;
+    (0..chunks)
+        .filter(|i| i % every == every / 2 || (chunks <= every / 2 && *i == 0))
+        .map(|i| (i * chunk_pages, ((i + 1) * chunk_pages).min(pages)))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct MoveDryRunOpts {
+    pub workers: usize,
+    pub chunk_pages: i64,
+    /// Read one chunk in this many.
+    pub every: i64,
+    /// The new table's fill factor; the source's if not given.
+    pub fillfactor: Option<u8>,
+    /// The run whose saved vias the move would write (`record`).
+    pub via_from: Option<String>,
+}
+
+/// Rows of one month (of `indexedAt`) that may take a saved via, and those
+/// that have one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MonthCounts {
+    pub eligible: u64,
+    pub filled: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MoveDryRunReport {
+    pub pages_total: u64,
+    pub pages_read: u64,
+    pub chunks: u64,
+    pub rows: u64,
+    /// The rows read, as heap tuples with their line pointers.
+    pub tuple_bytes: u64,
+    pub fillfactor: u8,
+    /// `(from, cutoff)` of the saved vias, if the move would write them.
+    pub via: Option<(String, String)>,
+    pub months: BTreeMap<String, MonthCounts>,
+    /// What the saved vias would add to the rows that take them.
+    pub via_bytes: u64,
+    /// Reading the chunks; then reading them again (now cached) with the
+    /// via lookups. Summed over the workers.
+    pub read_seconds: f64,
+    pub lookup_seconds: f64,
+    pub wall_seconds: f64,
+    pub workers: usize,
+}
+
+impl MoveDryRunReport {
+    fn merge(&mut self, o: Self) {
+        self.pages_read += o.pages_read;
+        self.chunks += o.chunks;
+        self.rows += o.rows;
+        self.tuple_bytes += o.tuple_bytes;
+        self.via_bytes += o.via_bytes;
+        self.read_seconds += o.read_seconds;
+        self.lookup_seconds += o.lookup_seconds;
+        for (month, m) in o.months {
+            let e = self.months.entry(month).or_default();
+            e.eligible += m.eligible;
+            e.filled += m.filled;
+        }
+    }
+
+    /// How many times the sample has to be taken to cover the table.
+    #[must_use]
+    pub fn scale(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        if self.pages_read == 0 {
+            0.0
+        } else {
+            self.pages_total as f64 / self.pages_read as f64
+        }
+    }
+
+    /// The new heap for the rows read, in bytes: 8 KB pages filled to the
+    /// fill factor, after the 24-byte page header. An estimate: it leaves
+    /// out the space a page can't use for want of room for one more row.
+    #[must_use]
+    pub fn heap_bytes(&self, with_via: bool) -> f64 {
+        let usable = 8192.0 - 24.0 - 8192.0 * f64::from(100 - self.fillfactor.min(100)) / 100.0;
+        #[allow(clippy::cast_precision_loss)]
+        let bytes = (self.tuple_bytes + if with_via { self.via_bytes } else { 0 }) as f64;
+        bytes / usable * 8192.0
+    }
+
+    #[must_use]
+    pub fn eligible(&self) -> u64 {
+        self.months.values().map(|m| m.eligible).sum()
+    }
+
+    #[must_use]
+    pub fn filled(&self) -> u64 {
+        self.months.values().map(|m| m.filled).sum()
+    }
+}
+
+/// `dry-run` of a move as it is (keep-all). Read-only; needs no `prepare`.
+///
+/// Reads a sample of the source and measures what the copy would read and
+/// write; with `via_from`, also how many rows would take a saved via, by
+/// month, and how long those lookups take.
+pub async fn dry_run_move(url: &str, t: &Target, o: &MoveDryRunOpts) -> Result<MoveDryRunReport> {
+    let control = connect(url).await?;
+    if !exists(&control, &t.source()).await? {
+        bail!("{} doesn't exist", t.source());
+    }
+    if o.chunk_pages < 1 || o.every < 1 {
+        bail!("chunk pages and the sampling step must be at least 1");
+    }
+    let fillfactor = match o.fillfactor {
+        Some(f) if (10..=100).contains(&f) => f,
+        Some(f) => bail!("fill factor {f}: it must be between 10 and 100"),
+        None => {
+            let f: i32 = control
+                .query_one(
+                    "SELECT coalesce((SELECT option_value::int FROM pg_options_to_table(c.reloptions) \
+                     WHERE option_name = 'fillfactor'), 100) FROM pg_class c WHERE c.oid = to_regclass($1)",
+                    &[&t.source()],
+                )
+                .await?
+                .get(0);
+            u8::try_from(f)?
+        }
+    };
+    let via = match &o.via_from {
+        None => None,
+        Some(from) => Some(ViaFill::resolve(&control, t, from).await?),
+    };
+    let pages = source_pages(&control, t).await?;
+    let picked = pick_chunks(pages, o.chunk_pages, o.every);
+    info!(
+        "dry-run: {} chunks of {} pages each ({pages} pages) with {} workers{}",
+        picked.len(),
+        o.chunk_pages,
+        o.workers,
+        via.as_ref().map_or_else(String::new, |v| format!(
+            ", with the {} vias {} saved before {}",
+            v.kind, v.from, v.cutoff
+        ))
+    );
+    let started = Instant::now();
+    let queue = Arc::new(Mutex::new(picked));
+    let mut tasks = Vec::new();
+    for _ in 0..o.workers.max(1) {
+        let (url, t, queue, via) = (url.to_owned(), t.clone(), Arc::clone(&queue), via.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut c = connect(&url).await?;
+            c.batch_execute(&format!(
+                "SET default_transaction_read_only = on; {LOOKUP_PLANNER}"
+            ))
+            .await?;
+            let mut report = MoveDryRunReport::default();
+            loop {
+                let next = queue
+                    .lock()
+                    .map_err(|_| eyre!("queue poisoned"))?
+                    .pop_front();
+                let Some((first, end)) = next else { break };
+                report.merge(sample_move_chunk(&mut c, &t, via.as_ref(), first, end).await?);
+                let left = queue.lock().map_or(0, |q| q.len());
+                if left % 100 == 0 {
+                    info!("dry-run: {left} chunks left");
+                }
+            }
+            Ok::<_, color_eyre::Report>(report)
+        }));
+    }
+    let mut report = MoveDryRunReport {
+        pages_total: u64::try_from(pages)?,
+        fillfactor,
+        via: via.map(|v| (v.from, v.cutoff)),
+        workers: o.workers.max(1),
+        ..MoveDryRunReport::default()
+    };
+    for task in tasks {
+        report.merge(task.await??);
+    }
+    report.wall_seconds = started.elapsed().as_secs_f64();
+    Ok(report)
+}
+
+/// One sampled chunk in one read-only snapshot: read it, then read it again
+/// with the via lookups the copy would make.
+async fn sample_move_chunk(
+    c: &mut Client,
+    t: &Target,
+    via: Option<&ViaFill>,
+    first: i64,
+    end: i64,
+) -> Result<MoveDryRunReport> {
+    let mut rep = MoveDryRunReport {
+        pages_read: u64::try_from(end - first)?,
+        chunks: 1,
+        ..MoveDryRunReport::default()
+    };
+    let range = format!("r.ctid >= '({first},0)'::tid AND r.ctid < '({end},0)'::tid");
+    let tx = chunk_transaction(c, true).await?;
+    let started = Instant::now();
+    // A heap tuple is its row, padded to 8 bytes, plus a 4-byte line pointer.
+    let row = tx
+        .query_one(
+            &format!(
+                "SELECT count(*)::bigint, coalesce(sum((pg_column_size(r.*) + 7) / 8 * 8 + 4), 0)::bigint \
+                 FROM {} r WHERE {range}",
+                t.source()
+            ),
+            &[],
+        )
+        .await?;
+    rep.read_seconds = started.elapsed().as_secs_f64();
+    rep.rows = u64::try_from(row.get::<_, i64>(0))?;
+    rep.tuple_bytes = u64::try_from(row.get::<_, i64>(1))?;
+    if let Some(v) = via {
+        let started = Instant::now();
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT left(r.\"indexedAt\", 7), count(*)::bigint, count(sv.via)::bigint, \
+                     coalesce(sum(pg_column_size(sv.via) + pg_column_size(sv.via_cid)), 0)::bigint \
+                     FROM {src} r{join} WHERE {range} AND {eligible} GROUP BY 1",
+                    src = t.source(),
+                    join = v.join("r"),
+                    eligible = v.eligible("r"),
+                ),
+                &[],
+            )
+            .await?;
+        rep.lookup_seconds = started.elapsed().as_secs_f64();
+        for row in &rows {
+            let month: Option<String> = row.get(0);
+            let m = rep.months.entry(month.unwrap_or_default()).or_default();
+            m.eligible += u64::try_from(row.get::<_, i64>(1))?;
+            m.filled += u64::try_from(row.get::<_, i64>(2))?;
+            rep.via_bytes += u64::try_from(row.get::<_, i64>(3))?;
+        }
+    }
+    tx.commit().await?;
     Ok(rep)
 }

@@ -1,7 +1,8 @@
 //! `verify`: compares the rewritten table with the original, key range by
 //! key range, each range in one snapshot.
 //!
-//! * every row of the rewritten table is in the original, identical;
+//! * every row of the rewritten table is in the original, identical (for a
+//!   move with saved vias: identical but for the via the rule gave it);
 //! * every row of the original that the rewritten table lacks is one the
 //!   rules drop: the standard shape, an own-table row with its URI, and its
 //!   `via`, if any, in the via table.
@@ -230,11 +231,9 @@ async fn check_range(
     report.original_rows = u64::try_from(orig)?;
     report.rewritten_rows = u64::try_from(rewritten)?;
 
-    let ocols: Vec<String> = m
-        .columns
-        .iter()
-        .map(|c| format!("o.{}", ident(c)))
-        .collect();
+    // What the rewritten row must be: the original's, with the saved via a
+    // move writes where the rule allows.
+    let ocols = m.values("o");
     let ncols: Vec<String> = m
         .columns
         .iter()
@@ -243,10 +242,11 @@ async fn check_range(
     tx.execute(
         &format!(
             "DECLARE rw_diff NO SCROLL CURSOR FOR \
-             SELECT n.{key}::text, o.{key} IS NULL FROM {rw} n LEFT JOIN {orig} o ON o.{key} = n.{key} \
+             SELECT n.{key}::text, o.{key} IS NULL FROM {rw} n LEFT JOIN {orig} o ON o.{key} = n.{key}{join} \
              WHERE {bn}{lg} AND (o.{key} IS NULL OR ROW({oc}) IS DISTINCT FROM ROW({nc}))",
             rw = pair.rewritten,
             orig = pair.original,
+            join = m.via_join("o"),
             lg = logged("n"),
             oc = ocols.join(", "),
             nc = ncols.join(", "),

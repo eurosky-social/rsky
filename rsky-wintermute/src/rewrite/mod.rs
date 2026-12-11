@@ -35,6 +35,8 @@
 //! 7. **fill-via** (for `record`, after the swap) puts the saved `via`s
 //!    into the own tables, where rows indexed before wintermute stored
 //!    `via` lack it; `fill-via --check` counts what is still missing.
+//!    A move of an own table (`like`) with `--via-from record` writes them
+//!    during its copy instead, by the same rule (see [`ViaFill`]).
 //! 8. **drop-old** drops `<table>_old`, only with an explicit go-ahead.
 //! 9. **cleanup** drops the helper tables; the via table only after a
 //!    complete check found nothing missing.
@@ -63,6 +65,8 @@ mod tests;
 mod tests_fill_via;
 #[cfg(test)]
 mod tests_juice;
+#[cfg(test)]
+mod tests_move;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
@@ -71,7 +75,10 @@ use tokio_postgres::{Client, GenericClient, NoTls};
 use tracing::warn;
 
 pub use copy::{ArchiveOpts, CopyOpts, CopyReport, copy};
-pub use dry_run::{DryRunOpts, DryRunReport, KindCounts, dry_run};
+pub use dry_run::{
+    DryRunOpts, DryRunReport, KindCounts, MonthCounts, MoveDryRunOpts, MoveDryRunReport, dry_run,
+    dry_run_move,
+};
 pub use fill_via::{
     FillCounts, FillViaOpts, FillViaReport, VIA_KINDS, fill_via, parse_kinds, pass_name,
 };
@@ -288,6 +295,8 @@ pub(crate) struct Meta {
     pub key: String,
     /// The columns the copy writes: all but generated ones.
     pub columns: Vec<String>,
+    /// For a move of an own table: the saved vias it writes as it copies.
+    pub via: Option<ViaFill>,
 }
 
 impl Meta {
@@ -298,17 +307,145 @@ impl Meta {
             .collect::<Vec<_>>()
             .join(", ")
     }
+
+    /// The values the move writes from source row `r`, one per column: as
+    /// they are, except `via` and `viaCid`, which take a saved via where the
+    /// rule allows (from [`ViaFill::join`], alias `sv`).
+    pub fn values(&self, r: &str) -> Vec<String> {
+        self.columns
+            .iter()
+            .map(|col| match (self.via.is_some(), col.as_str()) {
+                (true, "via") => format!("coalesce(sv.via, {r}.via)"),
+                (true, "viaCid") => format!("coalesce(sv.via_cid, {r}.\"viaCid\")"),
+                _ => format!("{r}.{}", ident(col)),
+            })
+            .collect()
+    }
+
+    /// [`Self::values`] as a select list, each named after its column.
+    pub fn select_list(&self, r: &str) -> String {
+        self.values(r)
+            .iter()
+            .zip(&self.columns)
+            .map(|(v, col)| format!("{v} AS {}", ident(col)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The join that [`Self::select_list`] needs, or nothing.
+    pub fn via_join(&self, r: &str) -> String {
+        self.via.as_ref().map_or_else(String::new, |v| v.join(r))
+    }
+}
+
+/// A move of `like`, `repost` or `follow` that writes the `via`s another
+/// run (`record`'s) saved, as `fill-via` would after it: into a row only if
+/// it has neither `via` nor `viaCid` and was indexed before that run's
+/// `prepare`. Everything else is copied as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViaFill {
+    /// The run that saved the vias (`record`).
+    pub from: String,
+    /// Its via table, quoted and qualified.
+    pub table: String,
+    /// The kind of the rows moved, as the via table names it (`like`).
+    pub kind: String,
+    /// That run's `prepare`, as `indexedAt` writes time.
+    pub cutoff: String,
+}
+
+impl ViaFill {
+    /// `LEFT JOIN LATERAL … sv`: the saved via of source row `r`, looked up
+    /// only for a row the rule lets take one. The `LIMIT` keeps the
+    /// subquery apart, so the rule's test on `r` runs before the index
+    /// lookup, not after it; and it picks the same via every time, should
+    /// a URI ever have two.
+    pub fn join(&self, r: &str) -> String {
+        format!(
+            " LEFT JOIN LATERAL (SELECT v.via, v.via_cid FROM {table} v \
+             WHERE {eligible} AND v.uri = {r}.uri::text AND v.kind = {kind} \
+             ORDER BY v.via, v.via_cid LIMIT 1) sv ON true",
+            table = self.table,
+            eligible = self.eligible(r),
+            kind = literal(&self.kind),
+        )
+    }
+
+    /// The rule's test on source row `r`: may it take a saved via?
+    pub fn eligible(&self, r: &str) -> String {
+        format!(
+            "({r}.via IS NULL AND {r}.\"viaCid\" IS NULL AND {r}.\"indexedAt\" < {})",
+            literal(&self.cutoff)
+        )
+    }
+
+    /// Checks that `t` can take the vias `from`'s run saved, and where they
+    /// are: `t` is an own table with a via, `from` was swapped (not back)
+    /// and its via table is there with its URI index.
+    pub async fn resolve(c: &(impl GenericClient + Sync), t: &Target, from: &str) -> Result<Self> {
+        let kind = fill_via::VIA_KINDS
+            .into_iter()
+            .find(|k| k.own_table() == t.table)
+            .ok_or_else(|| {
+                eyre!(
+                    "{} has no via: only like, repost and follow take saved vias",
+                    t.table
+                )
+            })?;
+        let have: Vec<String> = c
+            .query_one(
+                "SELECT coalesce(array_agg(attname::text), '{}') FROM pg_attribute \
+                 WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped \
+                 AND attname IN ('uri', 'via', 'viaCid', 'indexedAt')",
+                &[&t.source()],
+            )
+            .await?
+            .get(0);
+        if have.len() != 4 {
+            bail!("{} lacks uri, via, viaCid or indexedAt", t.source());
+        }
+        let src = Target {
+            schema: t.schema.clone(),
+            table: from.to_owned(),
+        };
+        let m = meta(c, &src).await?;
+        if m.mode != Mode::DropDuplicates {
+            bail!("{from} was moved as it is: it saved no vias");
+        }
+        need(c, &src, "swapped", "swap").await?;
+        refuse(c, &src, "swapped_back", "its run was swapped back").await?;
+        need(c, &src, "indexes_done", "build-indexes").await?;
+        if !exists(c, &src.aux("via")).await? || !exists(c, &src.aux("via_uri")).await? {
+            bail!("{} or its URI index is gone", src.aux_name("via"));
+        }
+        Ok(Self {
+            from: from.to_owned(),
+            table: src.aux("via"),
+            kind: kind.name().to_owned(),
+            cutoff: fill_via::cutoff(c, &src).await?,
+        })
+    }
 }
 
 pub(crate) async fn meta(c: &(impl GenericClient + Sync), t: &Target) -> Result<Meta> {
     need(c, t, "prepared_at", "prepare").await?;
     let mode = need(c, t, "mode", "prepare").await?;
     let columns = need(c, t, "columns", "prepare").await?;
+    let via = match state_get(c, t, "via_from").await? {
+        None => None,
+        Some(from) => Some(ViaFill {
+            from,
+            table: need(c, t, "via_table", "prepare").await?,
+            kind: need(c, t, "via_kind", "prepare").await?,
+            cutoff: need(c, t, "via_cutoff", "prepare").await?,
+        }),
+    };
     Ok(Meta {
         mode: Mode::parse(&mode).ok_or_else(|| eyre!("unknown mode {mode}"))?,
         tablespace: need(c, t, "tablespace", "prepare").await?,
         key: need(c, t, "key", "prepare").await?,
         columns: serde_json::from_str(&columns)?,
+        via,
     })
 }
 
