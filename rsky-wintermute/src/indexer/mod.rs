@@ -3811,7 +3811,7 @@ impl IndexerManager {
     }
 
     /// Extract via attribution `{uri, cid}` from a like/repost/follow record.
-    fn extract_via(record: &serde_json::Value) -> (Option<String>, Option<String>) {
+    pub(crate) fn extract_via(record: &serde_json::Value) -> (Option<String>, Option<String>) {
         let via = record.get("via");
         (
             via.and_then(|v| v.get("uri"))
@@ -5936,7 +5936,7 @@ impl SweepWindow {
 /// is dropped: the COPY path rendered the missing cid as `""` under `NULL ''`, so
 /// one such record violated `subject_cid NOT NULL` and failed every like/repost
 /// in its batch, requeued with it indefinitely.
-fn subject_strong_ref(record: &serde_json::Value) -> Option<(&str, &str)> {
+pub(crate) fn subject_strong_ref(record: &serde_json::Value) -> Option<(&str, &str)> {
     let subject = record.get("subject")?;
     let uri = subject.get("uri")?.as_str().filter(|v| !v.is_empty())?;
     let cid = subject.get("cid")?.as_str().filter(|v| !v.is_empty())?;

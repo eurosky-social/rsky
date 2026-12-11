@@ -268,7 +268,7 @@ pub fn sorted_deltas(counts: std::collections::HashMap<String, i64>) -> (Vec<Str
 }
 
 /// Increment a `post_agg` count column by exact per-uri deltas.
-async fn increment_post_agg(
+pub async fn increment_post_agg(
     client: &deadpool_postgres::Client,
     column: &str,
     counts: std::collections::HashMap<String, i64>,
